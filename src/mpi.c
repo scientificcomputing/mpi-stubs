@@ -40,6 +40,16 @@ static int next_op_id = HANDLE_OFFSET;
 static int next_group_id = HANDLE_OFFSET;
 static int next_info_id = HANDLE_OFFSET;
 
+/* --- Initialization state --- */
+/* MPI_Initialized stays true after MPI_Finalize; MPI_Finalized becomes true only after MPI_Finalize. */
+static int mpi_is_initialized = 0;
+static int mpi_is_finalized = 0;
+/* Thread support level. The stub is not thread compliant (MPI-5.0 Sec. 11.6.1: its state is unlocked
+ * globals and blocking calls never yield to other threads), so per MPI-5.0 Sec. 11.2.1 it "must always
+ * return provided = MPI_THREAD_SINGLE", whatever level is required. MPI_Init_thread and MPI_Query_thread
+ * both use this one constant. */
+#define MPI_STUB_THREAD_LEVEL MPI_THREAD_SINGLE
+
 static void safe_memcpy(void *dst, const void *src, size_t size) {
     if (size > 0 && dst != NULL && src != NULL && dst != src) memmove(dst, src, size); 
 }
@@ -498,8 +508,8 @@ int MPI_File_write_ordered_end(MPI_File fh, const void *buf, MPI_Status *status)
 int MPI_File_write_shared(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
 int MPI_File_write_shared_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
 
-int MPI_Finalize(void) { return MPI_SUCCESS; }
-int MPI_Finalized(int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
+int MPI_Finalize(void) { mpi_is_finalized = 1; return MPI_SUCCESS; }
+int MPI_Finalized(int *flag) { if(flag)*flag=mpi_is_finalized; return MPI_SUCCESS; }
 int MPI_Free_mem(void *base) { free(base); return MPI_SUCCESS; }
 
 int MPI_Gather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
@@ -606,9 +616,9 @@ int MPI_Info_get_string(MPI_Info info, const char *key, int *buflen, char *value
 int MPI_Info_get_valuelen(MPI_Info info, const char *key, int *valuelen, int *flag) { if(valuelen)*valuelen=0; if(flag)*flag=0; return MPI_SUCCESS; }
 int MPI_Info_set(MPI_Info info, const char *key, const char *value) { return MPI_SUCCESS; }
 
-int MPI_Init(int *argc, char ***argv) { return MPI_SUCCESS; }
-int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) { if(provided)*provided=required; return MPI_SUCCESS; }
-int MPI_Initialized(int *flag) { if(flag)*flag=1; return MPI_SUCCESS; }
+int MPI_Init(int *argc, char ***argv) { mpi_is_initialized = 1; return MPI_SUCCESS; }
+int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) { mpi_is_initialized = 1; if(provided)*provided=MPI_STUB_THREAD_LEVEL; return MPI_SUCCESS; }
+int MPI_Initialized(int *flag) { if(flag)*flag=mpi_is_initialized; return MPI_SUCCESS; }
 
 int MPI_Intercomm_create(MPI_Comm local_comm, int local_leader, MPI_Comm peer_comm, int remote_leader, int tag, MPI_Comm *newintercomm) { if(newintercomm)*newintercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
 int MPI_Intercomm_create_from_groups(MPI_Group local_group, int local_leader, MPI_Group remote_group, int remote_leader, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newintercomm) { if(newintercomm)*newintercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
@@ -726,7 +736,7 @@ int MPI_Psend_init_c(const void *buf, int partitions, MPI_Count count, MPI_Datat
 int MPI_Publish_name(const char *service_name, MPI_Info info, const char *port_name) { return MPI_SUCCESS; }
 int MPI_Put(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Put_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Query_thread(int *provided) { if(provided)*provided=MPI_THREAD_SINGLE; return MPI_SUCCESS; }
+int MPI_Query_thread(int *provided) { if(provided)*provided=MPI_STUB_THREAD_LEVEL; return MPI_SUCCESS; }
 int MPI_Raccumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Raccumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
@@ -1853,10 +1863,10 @@ MPI_Session MPI_Session_f2c(MPI_Fint session) { return (MPI_Session)(intptr_t)se
 MPI_Fint MPI_Session_c2f(MPI_Session session) { return (MPI_Fint)(intptr_t)session; }
 
 /* Environmental Management */
-void F_FUNC(init)(MPI_Fint *ierr) { *ierr = MPI_SUCCESS; }
-void F_FUNC(finalize)(MPI_Fint *ierr) { *ierr = MPI_SUCCESS; }
-void F_FUNC(initialized)(MPI_Fint *flag, MPI_Fint *ierr) { *flag = 1; *ierr = MPI_SUCCESS; }
-void F_FUNC(finalized)(MPI_Fint *flag, MPI_Fint *ierr) { *flag = 0; *ierr = MPI_SUCCESS; }
+void F_FUNC(init)(MPI_Fint *ierr) { *ierr = MPI_Init(NULL, NULL); }
+void F_FUNC(finalize)(MPI_Fint *ierr) { *ierr = MPI_Finalize(); }
+void F_FUNC(initialized)(MPI_Fint *flag, MPI_Fint *ierr) { int f = 0; *ierr = MPI_Initialized(&f); *flag = f; }
+void F_FUNC(finalized)(MPI_Fint *flag, MPI_Fint *ierr) { int f = 0; *ierr = MPI_Finalized(&f); *flag = f; }
 void F_FUNC(abort)(MPI_Fint *comm, MPI_Fint *errorcode, MPI_Fint *ierr) { exit(*errorcode); }
 double F_FUNC(wtime)(void) { return MPI_Wtime(); }
 double F_FUNC(wtick)(void) { return MPI_Wtick(); }

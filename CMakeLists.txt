@@ -89,7 +89,11 @@ install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod/
         OPTIONAL)
 
 # --- Testing ---
-enable_testing()
-add_executable(test_mpi_stub tests/test_mpi_stub.c)
-target_link_libraries(test_mpi_stub PRIVATE MPI::MPI_C)
-add_test(NAME MPIStubSanityCheck COMMAND test_mpi_stub)
+# Tests are off by default, so package builds (pip wheel, Docker, emscripten-forge) skip them.
+# Enable with -DBUILD_TESTING=ON. The tests directory can also be configured on its own against
+# an installed MPI; see tests/CMakeLists.txt.
+option(BUILD_TESTING "Build the mpi-stubs tests" OFF)
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()
