@@ -60,7 +60,8 @@ jobs:
         
         cmake -B build -S . \
           -G Ninja \
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          -DBUILD_TESTING=ON
 
     - name: Build Stub (Unix)
       if: runner.os != 'Windows'
@@ -79,6 +80,7 @@ jobs:
         cmake -B build -S . \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+          -DBUILD_TESTING=ON \
           -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=TRUE
 
     - name: Build Stub (Windows)
