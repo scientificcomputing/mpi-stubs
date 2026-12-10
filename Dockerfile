@@ -2,7 +2,6 @@ FROM ubuntu:24.04 AS dev-env
 
 ARG ADIOS2_VERSION=2.11.0
 ARG DOXYGEN_VERSION=1_14_0
-ARG GMSH_VERSION=4_15_0
 ARG HDF5_VERSION=2.0.0
 ARG KAHIP_VERSION=3.21
 ARG NUMPY_VERSION=2.3.5
@@ -29,8 +28,6 @@ RUN apt-get -qq update && \
     libboost-dev liblapack-dev libopenblas-dev libpugixml-dev \
     ninja-build pkg-config python3-dev python3-pip python3-venv \
     catch2 git graphviz libeigen3-dev valgrind wget \
-    libglu1 libxcursor-dev libxft2 libxinerama1 libfltk1.3-dev \
-    libfreetype6-dev libgl1-mesa-dev libocct-foundation-dev libocct-data-exchange-dev \
     bison flex && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
@@ -62,7 +59,7 @@ RUN env MPICC="${STUBS_DIR}/bin/mpicc" \
 RUN python3 -c "from mpi4py import MPI; print(MPI.Get_version())" && \
     python3 -c "import numpy; print(numpy.__version__)"
 
-# --- 4. System Libraries (Spdlog, Doxygen, KaHIP, HDF5, ADIOS2, GMSH) ---
+# --- 4. System Libraries (Spdlog, Doxygen, KaHIP, HDF5, ADIOS2) ---
 RUN wget -nc --quiet https://github.com/gabime/spdlog/archive/refs/tags/v${SPDLOG_VERSION}.tar.gz && \
     tar xfz v${SPDLOG_VERSION}.tar.gz && \
     cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPDLOG_BUILD_SHARED=ON -DSPDLOG_BUILD_PIC=ON -B build-dir -S spdlog-${SPDLOG_VERSION} && \
@@ -99,11 +96,7 @@ RUN wget -nc --quiet https://github.com/ornladios/ADIOS2/archive/v${ADIOS2_VERSI
     cmake -G Ninja -DADIOS2_USE_HDF5=on -DCMAKE_INSTALL_PYTHONDIR=/usr/local/lib/ -DADIOS2_USE_Fortran=off -DBUILD_TESTING=off -DADIOS2_BUILD_EXAMPLES=off -DADIOS2_USE_ZeroMQ=off -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx  -B build-dir -S ./adios2-v${ADIOS2_VERSION} && \
     cmake --build build-dir && cmake --install build-dir && rm -rf /tmp/*
 
-RUN git clone -b gmsh_${GMSH_VERSION} --single-branch --depth 1 https://gitlab.onelab.info/gmsh/gmsh.git && \
-    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_BUILD_DYNAMIC=1 -DENABLE_OPENMP=1 \
-          -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx \
-          -B build-dir -S gmsh && \
-    cmake --build build-dir && cmake --install build-dir && rm -rf /tmp/*
+# ADIOS2 installs its Python module into /usr/local/lib (CMAKE_INSTALL_PYTHONDIR above)
 ENV PYTHONPATH=/usr/local/lib:$PYTHONPATH
 
 # --- 5. Install PETSc (Single Arch: real64-32) ---
