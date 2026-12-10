@@ -17,8 +17,15 @@ void test_init_and_comm() {
     CHECK_MPI(MPI_Finalized(&final_flag));
     CHECK(final_flag == 0);
 
+    // The stub is not thread compliant, so it grants MPI_THREAD_SINGLE whatever is required
+    // (MPI-5.0 Sec. 11.2.1).
     CHECK_MPI(MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided));
-    CHECK(provided == MPI_THREAD_MULTIPLE);
+    CHECK(provided == MPI_THREAD_SINGLE);
+
+    // MPI_Query_thread reports the level granted by MPI_Init_thread.
+    int queried = -1;
+    CHECK_MPI(MPI_Query_thread(&queried));
+    CHECK(queried == provided);
 
     CHECK_MPI(MPI_Initialized(&init_flag));
     CHECK(init_flag == 1);

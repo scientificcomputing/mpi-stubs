@@ -94,3 +94,11 @@ add_executable(test_mpi_stub tests/test_mpi_stub.c)
 target_include_directories(test_mpi_stub PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(test_mpi_stub PRIVATE MPI::MPI_C)
 add_test(NAME MPIStubSanityCheck COMMAND test_mpi_stub)
+
+# Thread support level: one process per initialization path (MPI can be initialized only once).
+add_executable(test_thread_level tests/test_thread_level.c)
+target_include_directories(test_thread_level PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_thread_level PRIVATE MPI::MPI_C)
+foreach(mode IN ITEMS init single funneled multiple invalid)
+  add_test(NAME ThreadLevel.${mode} COMMAND test_thread_level ${mode})
+endforeach()
