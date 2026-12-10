@@ -30,41 +30,63 @@ void test_point_to_point() {
     printf("Running Point-to-Point Tests...\n");
     int send_val = 42;
     int recv_val = 0;
-    MPI_Request req;
+    MPI_Request send_req, recv_req;
     MPI_Status status;
 
-    CHECK_MPI(MPI_Isend(&send_val, 1, MPI_INT, 0, 0, MPI_COMM_WORLD, &req));
-    CHECK(req == MPI_REQUEST_NULL); // Stub should nullify requests immediately
+    // Non-blocking self send/recv: both return real requests that must be completed.
+    CHECK_MPI(MPI_Isend(&send_val, 1, MPI_INT, 0, 0, MPI_COMM_WORLD, &send_req));
+    CHECK_MPI(MPI_Irecv(&recv_val, 1, MPI_INT, 0, 0, MPI_COMM_WORLD, &recv_req));
 
-    CHECK_MPI(MPI_Irecv(&recv_val, 1, MPI_INT, 0, 0, MPI_COMM_WORLD, &req));
-    CHECK(req == MPI_REQUEST_NULL);
+    CHECK_MPI(MPI_Wait(&send_req, MPI_STATUS_IGNORE));
+    CHECK(send_req == MPI_REQUEST_NULL); // Completed requests are set to MPI_REQUEST_NULL
 
-    CHECK_MPI(MPI_Wait(&req, &status));
-    
+    CHECK_MPI(MPI_Wait(&recv_req, &status));
+    CHECK(recv_req == MPI_REQUEST_NULL);
+    CHECK(recv_val == 42);
+    CHECK(status.MPI_SOURCE == 0);
+    CHECK(status.MPI_TAG == 0);
+
+    // Sending to self and replacing leaves the value unchanged.
     CHECK_MPI(MPI_Sendrecv_replace(&send_val, 1, MPI_INT, 0, 0, 0, 0, MPI_COMM_WORLD, &status));
     CHECK(status.MPI_SOURCE == 0);
-    
+    CHECK(send_val == 42);
+
     printf("  [OK] Point-to-Point\n");
 }
 
 void test_collectives() {
     printf("Running Collectives Tests...\n");
-    int data[5] = {1, 2, 3, 4, 5};
+    const int data[5] = {1, 2, 3, 4, 5};
+    int buf[5] = {1, 2, 3, 4, 5};
     int recv[5] = {0};
     MPI_Request req;
 
-    CHECK_MPI(MPI_Bcast(data, 5, MPI_INT, 0, MPI_COMM_WORLD));
-    
-    // Test blocking reduce
+    CHECK_MPI(MPI_Bcast(buf, 5, MPI_INT, 0, MPI_COMM_WORLD));
+    CHECK(memcmp(buf, data, sizeof(data)) == 0);
+
+    // Blocking reduce: with one rank, MPI_SUM is the identity.
     CHECK_MPI(MPI_Allreduce(data, recv, 5, MPI_INT, MPI_SUM, MPI_COMM_WORLD));
-    
-    // Test MPI-3 non-blocking collective (crucial for DOLFINx)
+    CHECK(memcmp(recv, data, sizeof(data)) == 0);
+
+    // MPI-3 non-blocking collectives (crucial for DOLFINx) return a request to complete.
+    memset(recv, 0, sizeof(recv));
     CHECK_MPI(MPI_Iallreduce(data, recv, 5, MPI_INT, MPI_SUM, MPI_COMM_WORLD, &req));
+    CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
     CHECK(req == MPI_REQUEST_NULL);
-    
+    CHECK(memcmp(recv, data, sizeof(data)) == 0);
+
     // Scatter/Gather
+    memset(recv, 0, sizeof(recv));
     CHECK_MPI(MPI_Igather(data, 5, MPI_INT, recv, 5, MPI_INT, 0, MPI_COMM_WORLD, &req));
+    CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+    CHECK(req == MPI_REQUEST_NULL);
+    CHECK(memcmp(recv, data, sizeof(data)) == 0);
+
+    memset(recv, 0, sizeof(recv));
     CHECK_MPI(MPI_Iscatter(data, 5, MPI_INT, recv, 5, MPI_INT, 0, MPI_COMM_WORLD, &req));
+    CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+    CHECK(req == MPI_REQUEST_NULL);
+    CHECK(memcmp(recv, data, sizeof(data)) == 0);
 
     printf("  [OK] Collectives\n");
 }
