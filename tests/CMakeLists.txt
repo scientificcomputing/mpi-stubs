@@ -47,3 +47,10 @@ foreach(mode IN ITEMS init single funneled multiple invalid)
   add_test(NAME ThreadLevel.${mode} COMMAND test_thread_level ${mode})
   set_tests_properties(ThreadLevel.${mode} PROPERTIES LABELS "stub")
 endforeach()
+
+# Request cancellation, status fields, and dist-graph degrees and neighbourhood collectives.
+# Stub-specific: one test builds a dist-graph whose in-degree exceeds its out-degree, which
+# another MPI may reject or deadlock on, and one test sizes its loop to the stub's request queue.
+mpi_stubs_add_test_executable(test_neighbor_cancel test_neighbor_cancel.c)
+add_test(NAME NeighborAndCancel COMMAND test_neighbor_cancel)
+set_tests_properties(NeighborAndCancel PROPERTIES LABELS "stub")
