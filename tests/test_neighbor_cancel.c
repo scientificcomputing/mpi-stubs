@@ -11,15 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECK(cond)                                                            \
-  do                                                                           \
-  {                                                                            \
-    if (!(cond))                                                               \
-    {                                                                          \
-      fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-      exit(EXIT_FAILURE);                                                      \
-    }                                                                          \
-  } while (0)
+#include "check.h"
 
 /* Fill a status with junk bytes, as in an uninitialised stack variable. */
 static void poison(MPI_Status* status) { memset(status, 0xA5, sizeof(*status)); }

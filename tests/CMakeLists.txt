@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.15)
+
+project(mpi-stubs-tests LANGUAGES C)
+
+# Two ways to build these tests:
+#
+# 1. From the top-level project with -DBUILD_TESTING=ON: the tests link the stub library built
+#    in the same tree (MPI::MPI_C is an alias of the mpistub target).
+#
+# 2. Standalone, against any installed MPI (the stub, an MPI-5 ABI library, MPICH, Open MPI),
+#    using FindMPI's MPI::MPI_C. Either use the MPI compiler wrapper as the C compiler:
+#      cmake -S tests -B build-tests -DCMAKE_C_COMPILER=<prefix>/bin/mpicc
+#    or point FindMPI at the header and library directly:
+#      cmake -S tests -B build-tests -DMPI_C_HEADER_DIR=<prefix>/include \
+#            -DMPI_C_LIB_NAMES=mpi -DMPI_mpi_LIBRARY=<prefix>/lib/libmpi.so
+#    (-DMPI_C_COMPILER=<prefix>/bin/mpicc does not work with the stub yet: FindMPI queries the
+#    wrapper with -show/-showme, which the stub's wrappers don't support.)
+#    Tests labelled "stub" check behaviour specific to the stub (for example the granted thread
+#    level); exclude them when testing another MPI with `ctest -LE stub`.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  include(CTest)
+  find_package(MPI REQUIRED COMPONENTS C)
+endif()
+
+# mpi_stubs_add_test_executable(<name> <source>): a C test program linked against MPI.
+function(mpi_stubs_add_test_executable name source)
+  add_executable(${name} ${source})
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(${name} PRIVATE MPI::MPI_C)
+endfunction()
+
+# Basic sanity checks across init, point-to-point, collectives, attributes, file I/O and finalize.
+# Stub-specific: expects MPI_THREAD_SINGLE and uses an attribute key without creating it.
+mpi_stubs_add_test_executable(test_mpi_stub test_mpi_stub.c)
+add_test(NAME MPIStubSanityCheck COMMAND test_mpi_stub)
+set_tests_properties(MPIStubSanityCheck PROPERTIES LABELS "stub")
+
+# Thread support level: one process per initialization path (MPI can be initialized only once).
+# Stub-specific: a thread-compliant MPI may grant more than MPI_THREAD_SINGLE.
+mpi_stubs_add_test_executable(test_thread_level test_thread_level.c)
+foreach(mode IN ITEMS init single funneled multiple invalid)
+  add_test(NAME ThreadLevel.${mode} COMMAND test_thread_level ${mode})
+  set_tests_properties(ThreadLevel.${mode} PROPERTIES LABELS "stub")
+endforeach()
+
+# Request cancellation, status fields, and dist-graph degrees and neighbourhood collectives.
+# Stub-specific: one test builds a dist-graph whose in-degree exceeds its out-degree, which
+# another MPI may reject or deadlock on, and one test sizes its loop to the stub's request queue.
+mpi_stubs_add_test_executable(test_neighbor_cancel test_neighbor_cancel.c)
+add_test(NAME NeighborAndCancel COMMAND test_neighbor_cancel)
+set_tests_properties(NeighborAndCancel PROPERTIES LABELS "stub")
