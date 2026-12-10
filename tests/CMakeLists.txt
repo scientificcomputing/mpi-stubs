@@ -27,6 +27,11 @@ function(mpi_stubs_add_test_executable name source)
   add_executable(${name} ${source})
   target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(${name} PRIVATE MPI::MPI_C)
+  # Windows has no RPATH: a program finds a DLL only in its own directory or on PATH. When the
+  # tests build with the stub, put each test program in the directory that holds the stub DLL.
+  if(WIN32 AND TARGET mpistub)
+    set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:mpistub>)
+  endif()
 endfunction()
 
 # Basic sanity checks across init, point-to-point, collectives, attributes, file I/O and finalize.
