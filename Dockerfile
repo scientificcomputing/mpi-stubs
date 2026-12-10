@@ -1,13 +1,21 @@
-FROM ubuntu:24.04 AS dev-env
+FROM ubuntu:26.04 AS dev-env
 
 ARG ADIOS2_VERSION=2.11.0
 ARG DOXYGEN_VERSION=1_14_0
 ARG HDF5_VERSION=2.0.0
 ARG KAHIP_VERSION=3.21
 ARG NUMPY_VERSION=2.3.5
-ARG PETSC_VERSION=3.24.2
-ARG SLEPC_VERSION=3.24.1
+ARG PETSC_VERSION=3.26.2
+ARG SLEPC_VERSION=3.26.1
 ARG SPDLOG_VERSION=1.16.0
+# The FEniCS components are pinned to commits that build and pass the DOLFINx
+# tests together against mpi-stubs. UFL and FFCx are pinned to the commits just
+# before the dP (vertex) -> dp (peak) rename (UFL #538, FFCx #907), which DOLFINx
+# main has not caught up with yet. Update all four refs together.
+ARG BASIX_REF=1b6759c3516df4cab86bc4b7a2f0166dc7e7ae3e
+ARG UFL_REF=88be4cca6bb2026d66f383cc585213464ce2007e
+ARG FFCX_REF=1fa0a4ed8dab314ec6cca64494b36db4c249591e
+ARG DOLFINX_REF=ec813fe02b727264d9a9cebb7a0865a4bd3e4567
 
 # Compiler optimisation flags for SLEPc and PETSc.
 ARG PETSC_SLEPC_OPTFLAGS="-O2"
@@ -123,7 +131,6 @@ RUN git clone --depth=1 -b v${PETSC_VERSION} https://gitlab.com/petsc/petsc.git 
     --download-mumps \
     --download-ptscotch \
     --download-scalapack \
-    --download-spai \
     --download-suitesparse \
     --download-superlu \
     --download-superlu_dist && \
@@ -151,7 +158,7 @@ ARG DOLFINX_CMAKE_BUILD_TYPE="Developer"
 ENV PETSC_ARCH=linux-gnu-real64-32
 
 RUN git clone https://github.com/FEniCS/basix.git /tmp/basix && \
-    cd /tmp/basix/cpp && \
+    cd /tmp/basix && git checkout -q ${BASIX_REF} && cd cpp && \
     cmake -G Ninja -DCMAKE_BUILD_TYPE=${DOLFINX_CMAKE_BUILD_TYPE} \
     -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx \
     -B build-dir -S . && \
@@ -160,14 +167,15 @@ RUN git clone https://github.com/FEniCS/basix.git /tmp/basix && \
     rm -rf /tmp/*
 
 RUN git clone https://github.com/FEniCS/ufl.git /tmp/ufl && \
-    cd /tmp/ufl && pip install --no-cache-dir . && \
+    cd /tmp/ufl && git checkout -q ${UFL_REF} && pip install --no-cache-dir . && \
     git clone https://github.com/FEniCS/ffcx.git /tmp/ffcx && \
-    cd /tmp/ffcx && pip install --no-cache-dir . && \
+    cd /tmp/ffcx && git checkout -q ${FFCX_REF} && pip install --no-cache-dir . && \
     rm -rf /tmp/*
 
     
 # --- 8. Build DOLFINx (from local repository context) ---
-RUN git clone https://github.com/FEniCS/dolfinx.git /dolfinx
+RUN git clone https://github.com/FEniCS/dolfinx.git /dolfinx && \
+    git -C /dolfinx checkout -q ${DOLFINX_REF}
 # We explicitly override FindMPI variables so CMake doesn't try to invoke `mpicc --showme`
 RUN cd /dolfinx/cpp && \
     PETSC_ARCH=linux-gnu-real64-32 cmake -G Ninja -DCMAKE_INSTALL_PREFIX=/usr/local/dolfinx-real \
