@@ -9,13 +9,21 @@ void test_init_and_comm() {
     int argc = 0;
     char **argv = NULL;
     int provided;
-    
+
+    // MPI_Initialized and MPI_Finalized may be called before MPI_Init.
+    int init_flag = -1, final_flag = -1;
+    CHECK_MPI(MPI_Initialized(&init_flag));
+    CHECK(init_flag == 0);
+    CHECK_MPI(MPI_Finalized(&final_flag));
+    CHECK(final_flag == 0);
+
     CHECK_MPI(MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided));
     CHECK(provided == MPI_THREAD_MULTIPLE);
 
-    int init_flag = 0;
     CHECK_MPI(MPI_Initialized(&init_flag));
     CHECK(init_flag == 1);
+    CHECK_MPI(MPI_Finalized(&final_flag));
+    CHECK(final_flag == 0);
 
     int rank, size;
     CHECK_MPI(MPI_Comm_rank(MPI_COMM_WORLD, &rank));
@@ -154,7 +162,12 @@ void test_finalize() {
     int final_flag = 0;
     CHECK_MPI(MPI_Finalized(&final_flag));
     CHECK(final_flag == 1);
-    
+
+    // MPI_Initialized stays true after MPI_Finalize.
+    int init_flag = 0;
+    CHECK_MPI(MPI_Initialized(&init_flag));
+    CHECK(init_flag == 1);
+
     printf("  [OK] Finalize\n");
 }
 
