@@ -1,12 +1,13 @@
 FROM ubuntu:26.04 AS dev-env
 
-ARG ADIOS2_VERSION=2.11.0
-ARG DOXYGEN_VERSION=1_14_0
 ARG HDF5_VERSION=2.0.0
-ARG KAHIP_VERSION=3.21
 ARG NUMPY_VERSION=2.3.5
 ARG PETSC_VERSION=3.26.2
+ARG SCOTCH_VERSION=7.0.15
 ARG SLEPC_VERSION=3.26.1
+# PETSc 3.26 downloads SuperLU_DIST 9.2.1, but DOLFINx needs at least 9.3.2.
+# PETSc main downloads 9.3.2; drop this override once a PETSc release does.
+ARG SUPERLU_DIST_VERSION=9.3.2
 ARG SPDLOG_VERSION=1.16.0
 # The FEniCS components are pinned to commits that build and pass the DOLFINx
 # tests together against mpi-stubs. UFL and FFCx are pinned to the commits just
@@ -36,7 +37,7 @@ RUN apt-get -qq update && \
     libboost-dev liblapack-dev libopenblas-dev libpugixml-dev \
     ninja-build pkg-config python3-dev python3-pip python3-venv \
     catch2 git graphviz libeigen3-dev valgrind wget \
-    bison flex && \
+    libmetis-dev bison flex && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
@@ -67,28 +68,11 @@ RUN env MPICC="${STUBS_DIR}/bin/mpicc" \
 RUN python3 -c "from mpi4py import MPI; print(MPI.Get_version())" && \
     python3 -c "import numpy; print(numpy.__version__)"
 
-# --- 4. System Libraries (Spdlog, Doxygen, KaHIP, HDF5, ADIOS2) ---
+# --- 4. System Libraries (spdlog, HDF5, PT-Scotch) ---
 RUN wget -nc --quiet https://github.com/gabime/spdlog/archive/refs/tags/v${SPDLOG_VERSION}.tar.gz && \
     tar xfz v${SPDLOG_VERSION}.tar.gz && \
     cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPDLOG_BUILD_SHARED=ON -DSPDLOG_BUILD_PIC=ON -B build-dir -S spdlog-${SPDLOG_VERSION} && \
     cmake --build build-dir && cmake --install build-dir && rm -rf /tmp/*
-
-RUN wget -nc --quiet https://github.com/doxygen/doxygen/archive/refs/tags/Release_${DOXYGEN_VERSION}.tar.gz && \
-    tar xfz Release_${DOXYGEN_VERSION}.tar.gz && \
-    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -B build-dir -S doxygen-Release_${DOXYGEN_VERSION} && \
-    cmake --build build-dir && cmake --install build-dir && rm -rf /tmp/*
-
-# Install KaHIP
-RUN wget -nc --quiet https://github.com/kahip/kahip/archive/v${KAHIP_VERSION}.tar.gz && \
-    tar -xf v${KAHIP_VERSION}.tar.gz && \
-    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release \
-          -DNONATIVEOPTIMIZATIONS=on \
-          -DCMAKE_C_COMPILER=mpicc \
-          -DCMAKE_CXX_COMPILER=mpicxx \
-          -B build-dir -S KaHIP-${KAHIP_VERSION} && \
-    cmake --build build-dir && \
-    cmake --install build-dir && \
-    rm -rf /tmp/*
 
 # HDF5 uses our mpicc natively because it is in the PATH
 RUN wget -nc --quiet https://github.com/HDFGroup/hdf5/archive/refs/tags/hdf5_${HDF5_VERSION}.tar.gz && \
@@ -99,13 +83,21 @@ RUN wget -nc --quiet https://github.com/HDFGroup/hdf5/archive/refs/tags/hdf5_${H
           -B build-dir -S hdf5-hdf5_${HDF5_VERSION} && \
     cmake --build build-dir && cmake --install build-dir && rm -rf /tmp/*
 
-RUN wget -nc --quiet https://github.com/ornladios/ADIOS2/archive/v${ADIOS2_VERSION}.tar.gz -O adios2-v${ADIOS2_VERSION}.tar.gz && \
-    mkdir -p adios2-v${ADIOS2_VERSION} && tar -xf adios2-v${ADIOS2_VERSION}.tar.gz -C adios2-v${ADIOS2_VERSION} --strip-components 1 && \
-    cmake -G Ninja -DADIOS2_USE_HDF5=on -DCMAKE_INSTALL_PYTHONDIR=/usr/local/lib/ -DADIOS2_USE_Fortran=off -DBUILD_TESTING=off -DADIOS2_BUILD_EXAMPLES=off -DADIOS2_USE_ZeroMQ=off -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx  -B build-dir -S ./adios2-v${ADIOS2_VERSION} && \
-    cmake --build build-dir && cmake --install build-dir && rm -rf /tmp/*
-
-# ADIOS2 installs its Python module into /usr/local/lib (CMAKE_INSTALL_PYTHONDIR above)
-ENV PYTHONPATH=/usr/local/lib:$PYTHONPATH
+# PT-Scotch is built here, not by PETSc, so that SuperLU_DIST can use its ParMETIS
+# compatibility library for ParMETIS ordering, which DOLFINx requires. PETSc's own
+# PT-Scotch build prefixes the compatibility symbols (SCOTCH_ParMETIS_V3_NodeND), which
+# SuperLU_DIST cannot link against. parmetis.h goes into its own directory, so that
+# Scotch's metis.h does not shadow the METIS header from libmetis-dev.
+RUN wget -nc --quiet https://gitlab.inria.fr/scotch/scotch/-/archive/v${SCOTCH_VERSION}/scotch-v${SCOTCH_VERSION}.tar.gz && \
+    tar xfz scotch-v${SCOTCH_VERSION}.tar.gz && \
+    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED_LIBS=ON \
+          -DCMAKE_C_COMPILER=mpicc -DINTSIZE=32 -DTHREADS=OFF -DMPI_THREAD_MULTIPLE=OFF \
+          -DBUILD_PTSCOTCH=ON -DBUILD_LIBSCOTCHMETIS=ON -DBUILD_LIBESMUMPS=ON \
+          -DINSTALL_METIS_HEADERS=OFF -DSCOTCH_METIS_PREFIX=OFF -DBUILD_FORTRAN=OFF -DENABLE_TESTS=OFF \
+          -B build-dir -S scotch-v${SCOTCH_VERSION} && \
+    cmake --build build-dir && cmake --install build-dir && \
+    install -D -m 644 build-dir/src/include/parmetis.h /usr/local/include/scotch-parmetis/parmetis.h && \
+    ldconfig && rm -rf /tmp/*
 
 # --- 5. Install PETSc (Single Arch: real64-32) ---
 ENV PETSC_DIR=/usr/local/petsc 
@@ -125,15 +117,16 @@ RUN git clone --depth=1 -b v${PETSC_VERSION} https://gitlab.com/petsc/petsc.git 
     --with-mpi-dir="${STUBS_DIR}" \
     --with-scalar-type=real \
     --with-precision=double \
-    --download-hypre \
-    --download-metis \
+    --with-metis \
+    --with-parmetis=0 \
+    --with-ptscotch-include=/usr/local/include \
+    --with-ptscotch-lib="-L/usr/local/lib -lptesmumps -lptscotchparmetisv3 -lptscotch -lptscotcherr -lesmumps -lscotch -lscotcherr" \
     --download-mumps-avoid-mpi-in-place \
     --download-mumps \
-    --download-ptscotch \
     --download-scalapack \
-    --download-suitesparse \
-    --download-superlu \
-    --download-superlu_dist && \
+    --download-superlu_dist \
+    --download-superlu_dist-commit=v${SUPERLU_DIST_VERSION} \
+    --download-superlu_dist-cmake-arguments="-DTPL_ENABLE_PARMETISLIB=ON -DTPL_PARMETIS_INCLUDE_DIRS=/usr/local/include/scotch-parmetis -DTPL_PARMETIS_LIBRARIES='-L/usr/local/lib;-lptscotchparmetisv3;-lptscotch;-lptscotcherr;-lscotch;-lscotcherr;-lmetis'" && \
     make PETSC_ARCH=linux-gnu-real64-32 all && \
     cd src/binding/petsc4py && \
     PETSC_ARCH=linux-gnu-real64-32 pip -v install --no-cache-dir --no-build-isolation . && \
@@ -182,7 +175,8 @@ RUN cd /dolfinx/cpp && \
           -DCMAKE_BUILD_TYPE=${DOLFINX_CMAKE_BUILD_TYPE} \
           -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx \
           -DPETSC_DIR=/usr/local/petsc \
-          -DDOLFINX_ENABLE_PETSC=ON -DDOLFINX_ENABLE_SLEPC=ON -DDOLFINX_ENABLE_SCOTCH=ON -DDOLFINX_ENABLE_KAHIP=ON -DDOLFINX_ENABLE_ADIOS2=ON \
+          -DDOLFINX_ENABLE_PETSC=ON -DDOLFINX_ENABLE_SLEPC=ON -DDOLFINX_ENABLE_SCOTCH=ON -DDOLFINX_ENABLE_SUPERLU_DIST=ON \
+          -DDOLFINX_ENABLE_KAHIP=OFF -DDOLFINX_ENABLE_ADIOS2=OFF \
           -B build-dir -S . && \
     cmake --build build-dir -j ${BUILD_NP} && \
     cmake --install build-dir && \
