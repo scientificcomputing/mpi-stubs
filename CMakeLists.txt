@@ -91,5 +91,6 @@ install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod/
 # --- Testing ---
 enable_testing()
 add_executable(test_mpi_stub tests/test_mpi_stub.c)
+target_include_directories(test_mpi_stub PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(test_mpi_stub PRIVATE MPI::MPI_C)
 add_test(NAME MPIStubSanityCheck COMMAND test_mpi_stub)
