@@ -46,8 +46,9 @@ static void safe_memcpy(void *dst, const void *src, size_t size) {
 
 /* --- Communicators --- */
 #define MAX_COMM_IDS 65536
-/* Neighbourhood sizes of graph/dist-graph communicators. On a single process every
- * neighbour is this process, so only the counts are stored. */
+/* In-degree and out-degree of each graph or distributed-graph communicator. Every
+ * neighbour of a single process is the process itself, so the stub stores the degrees
+ * and not the neighbour ranks. */
 static int comm_indegree[MAX_COMM_IDS] = {0};
 static int comm_outdegree[MAX_COMM_IDS] = {0};
 static int comm_active[MAX_COMM_IDS] = {0};
@@ -72,10 +73,10 @@ static int allocate_comm_id() {
     return HANDLE_OFFSET;
 }
 
-/* Number of blocks a neighbourhood collective exchanges. On a single process the j-th
- * block sent (to destination j, this process) is the j-th block received (from source j),
- * so min(indegree, outdegree) blocks are transferred and neither the send-side nor the
- * receive-side arrays are read past their length. */
+/* Return the number of blocks that a neighbourhood collective exchanges on comm. Block j
+ * goes to destination j and arrives from source j, and both are the calling process.
+ * The function returns min(indegree, outdegree), so the collective reads no send array
+ * and no receive array past its end. */
 static int neighbor_pairs(MPI_Comm comm) {
     int cid = (int)(intptr_t)comm;
     if (cid < 0 || cid >= MAX_COMM_IDS) return 0;
@@ -213,11 +214,12 @@ static void set_status_count(MPI_Status *status, MPI_Count count_in_bytes) {
     }
 }
 
-/* MPI_Status.MPI_internal layout: [0..1] byte count (an MPI_Count), [2] cancelled flag. */
+/* MPI_Status.MPI_internal holds the byte count, an MPI_Count, in entries 0 and 1, and
+ * the cancelled flag in entry 2. */
 #define STATUS_CANCELLED_IDX 2
 _Static_assert(sizeof(MPI_Count) <= 2 * sizeof(int), "byte count must fit in MPI_internal[0..1]");
 
-/* Fill every field of a status, so callers never read uninitialised memory. */
+/* Set every field of a status, so that no caller reads uninitialised memory. */
 static void set_status(MPI_Status *status, int source, int tag, MPI_Count count_in_bytes, int cancelled) {
     if (status && status != MPI_STATUS_IGNORE) {
         status->MPI_SOURCE = source; status->MPI_TAG = tag;
@@ -225,7 +227,8 @@ static void set_status(MPI_Status *status, int source, int tag, MPI_Count count_
         status->MPI_internal[STATUS_CANCELLED_IDX] = cancelled;
     }
 }
-/* The 'empty' status of the MPI standard (Sec. 3.7.3). */
+/* Set the empty status that Section 3.7.3 of the MPI standard defines: source
+ * MPI_ANY_SOURCE, tag MPI_ANY_TAG, a count of zero and a cleared cancelled flag. */
 static void set_empty_status(MPI_Status *status) { set_status(status, MPI_ANY_SOURCE, MPI_ANY_TAG, 0, 0); }
 
 static MPI_Count get_status_count_impl(const MPI_Status *status) {
@@ -332,9 +335,9 @@ int MPI_Buffer_detach(void *buffer_addr, int *size) { if(size)*size=0; return MP
 int MPI_Buffer_detach_c(void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
 int MPI_Buffer_flush(void) { return MPI_SUCCESS; }
 int MPI_Buffer_iflush(MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-/* A send or receive that has not been matched yet is cancelled; it never matches afterwards
- * and the Wait/Test that completes it reports MPI_Test_cancelled == true. Requests that
- * already completed (and collective/persistent requests) are left alone. */
+/* Cancel a send or receive that has not matched. A cancelled request never matches. The
+ * MPI_Wait or MPI_Test call that completes the request sets the cancelled flag in the
+ * status. The function leaves matched, collective and persistent requests unchanged. */
 int MPI_Cancel(MPI_Request *request) {
     if (request && *request != MPI_REQUEST_NULL) {
         int rid = (int)(intptr_t)*request;

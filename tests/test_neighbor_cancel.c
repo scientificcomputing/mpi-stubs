@@ -1,11 +1,11 @@
-/* Regression tests for request cancellation, status fields and neighbourhood
- * collectives on distributed-graph communicators.
+/* Tests for request cancellation, for the fields of MPI_Status, and for the degrees
+ * and neighbourhood collectives of distributed-graph communicators.
  *
- * DOLFINx discovers communication graphs with an NBX loop that ends by cancelling
- * its last posted receive. If the cancellation is not reported, the receive's
- * MPI_SOURCE is taken as an extra source rank, the neighbourhood communicator is
- * created with indegree != outdegree, and MPI_Neighbor_alltoallv used to read past
- * the end of the send-side count arrays. */
+ * One test finds the source ranks of a communication graph with the nonblocking
+ * consensus algorithm, NBX. The algorithm ends by cancelling its last receive, so
+ * the test checks that the status of that receive reports the cancellation. Another
+ * test runs MPI_Neighbor_alltoallv on a communicator whose in-degree exceeds its
+ * out-degree. AddressSanitizer checks that the call reads no array past its end. */
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +21,7 @@
     }                                                                          \
   } while (0)
 
-/* Fill a status with junk, as an uninitialised stack variable would be. */
+/* Fill a status with junk bytes, as in an uninitialised stack variable. */
 static void poison(MPI_Status* status) { memset(status, 0xA5, sizeof(*status)); }
 
 static void test_cancel_unmatched_recv(void)
@@ -39,7 +39,8 @@ static void test_cancel_unmatched_recv(void)
   MPI_Test_cancelled(&status, &cancelled);
   CHECK(cancelled == 1);
 
-  /* The cancelled receive must not swallow a later message on the same tag. */
+  /* A later message with the same tag goes to the new receive, not to the
+   * cancelled one. */
   int send = 42, recv = 0;
   MPI_Request sreq, rreq;
   MPI_Isend(&send, 1, MPI_INT, 0, 7, MPI_COMM_WORLD, &sreq);
@@ -65,7 +66,7 @@ static void test_cancel_via_test(void)
   MPI_Irecv(&buf, 1, MPI_INT, MPI_ANY_SOURCE, 8, MPI_COMM_WORLD, &req);
   int flag = 1;
   MPI_Test(&req, &flag, MPI_STATUS_IGNORE);
-  CHECK(flag == 0); /* nothing sent yet */
+  CHECK(flag == 0); /* no message has been sent */
   MPI_Cancel(&req);
   MPI_Status status;
   poison(&status);
@@ -83,7 +84,7 @@ static void test_cancel_matched_is_noop(void)
   MPI_Request sreq, rreq;
   MPI_Irecv(&recv, 1, MPI_INT, 0, 9, MPI_COMM_WORLD, &rreq);
   MPI_Isend(&send, 1, MPI_INT, 0, 9, MPI_COMM_WORLD, &sreq);
-  MPI_Cancel(&rreq); /* already matched: cancellation must fail */
+  MPI_Cancel(&rreq); /* the receive has matched, so the cancellation fails */
   MPI_Status status;
   poison(&status);
   MPI_Wait(&rreq, &status);
@@ -109,13 +110,13 @@ static void test_empty_status(void)
   CHECK(status.MPI_TAG == MPI_ANY_TAG);
 }
 
-/* Request slots are recycled once the request queue wraps around. A recycled slot
- * must not inherit state (such as having been waited on) from its previous use,
- * otherwise a receive that matches as soon as it is posted completes without its
- * status being filled in. */
+/* The stub reuses request slots after the request queue wraps around. A receive that
+ * matches when it is posted must still set every status field, even when its slot held
+ * a completed request before. */
 static void test_recycled_requests_report_status(void)
 {
-  /* Two slots per iteration: enough iterations to wrap the 61440-slot queue once. */
+  /* Each iteration takes two slots, so 32768 iterations wrap the 61440-slot
+   * queue once. */
   for (int i = 0; i < 32768; ++i)
   {
     int send = i, recv = -1;
@@ -135,7 +136,7 @@ static void test_recycled_requests_report_status(void)
   }
 }
 
-/* The cancelled flag and the element count are independent status fields. */
+/* Setting the cancelled flag leaves the element count unchanged. */
 static void test_status_fields_independent(void)
 {
   MPI_Status status;
@@ -154,7 +155,11 @@ static void test_status_fields_independent(void)
   CHECK(count == 3);
 }
 
-/* Same algorithm as dolfinx::MPI::compute_graph_edges_nbx (nbx_consensus_rounds). */
+/* Find the ranks that send to this process with the NBX algorithm. Each process
+ * sends a synchronous message to every destination and receives messages until all
+ * its sends complete. The process then joins a nonblocking barrier, keeps receiving
+ * until the barrier completes, and cancels its last receive. If that cancellation
+ * fails, the receive has matched, and its source joins the list. */
 static int nbx_sources(MPI_Comm comm, int nedges, const int* edges, int tag,
                        int* src, int maxsrc)
 {
@@ -218,7 +223,8 @@ static int nbx_sources(MPI_Comm comm, int nedges, const int* edges, int tag,
 
 static void test_nbx_finds_exactly_self(void)
 {
-  /* Repeat, so stale requests from an earlier round would show up. */
+  /* Repeat the search, so that a stale request from an earlier round makes a
+   * check fail. */
   for (int round = 0; round < 5; ++round)
   {
     const int dest[] = {0};
@@ -238,7 +244,7 @@ static void test_dist_graph_degrees(void)
   MPI_Comm g;
   int in = -1, out = -1, weighted = -1;
 
-  /* Adjacent constructor: degrees are taken as given. */
+  /* The adjacent constructor stores the degrees that the caller passes. */
   MPI_Dist_graph_create_adjacent(MPI_COMM_WORLD, 2, zeros, MPI_UNWEIGHTED, 1, zeros,
                                  MPI_UNWEIGHTED, MPI_INFO_NULL, 0, &g);
   MPI_Dist_graph_neighbors_count(g, &in, &out, &weighted);
@@ -249,7 +255,7 @@ static void test_dist_graph_degrees(void)
   CHECK(srcs[0] == 0 && srcs[1] == 0);
   CHECK(dsts[0] == 0 && dsts[1] == -1);
 
-  /* Duplicates keep both degrees. */
+  /* A duplicate keeps both degrees. */
   MPI_Comm gdup;
   MPI_Comm_dup(g, &gdup);
   MPI_Dist_graph_neighbors_count(gdup, &in, &out, &weighted);
@@ -258,8 +264,9 @@ static void test_dist_graph_degrees(void)
   MPI_Comm_free(&gdup);
   MPI_Comm_free(&g);
 
-  /* General constructor: on one process every edge is 0 -> 0, so both degrees
-   * equal the total number of edges, summed over all listed sources. */
+  /* On one process, every edge of the general constructor goes from rank 0 to
+   * rank 0. Both degrees therefore equal the number of edges, summed over all
+   * listed sources. */
   const int degrees[] = {1, 2};
   MPI_Dist_graph_create(MPI_COMM_WORLD, 2, zeros, degrees, (const int[]){0, 0, 0},
                         MPI_UNWEIGHTED, MPI_INFO_NULL, 0, &g);
@@ -271,9 +278,9 @@ static void test_dist_graph_degrees(void)
 
 static void test_neighbor_alltoallv_unequal_degrees(void)
 {
-  /* indegree 2, outdegree 1: only one block can be exchanged, and the send-side
-   * arrays have exactly one element (heap-allocated, so AddressSanitizer catches
-   * any read past them). */
+  /* With in-degree 2 and out-degree 1, the collective exchanges one block. The send
+   * arrays hold one element each. They live on the heap, so AddressSanitizer
+   * reports any read past their end. */
   const int zeros[] = {0, 0};
   MPI_Comm g;
   MPI_Dist_graph_create_adjacent(MPI_COMM_WORLD, 2, zeros, MPI_UNWEIGHTED, 1, zeros,
