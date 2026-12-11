@@ -81,8 +81,10 @@ ctest --test-dir build --output-on-failure
 python -m pip download --no-deps --no-binary mpi4py mpi4py==4.1.2
 tar xf mpi4py-4.1.2.tar.gz
 MPICC=<prefix>/bin/mpicc python -m pip install --no-cache-dir --no-binary mpi4py mpi4py-4.1.2.tar.gz
-python tools/run_mpi4py.py mpi4py-4.1.2 --out mpi4py-results
+MPI4PY_TEST_SPAWN=0 python tools/run_mpi4py.py mpi4py-4.1.2 --out mpi4py-results
 ```
+
+`MPI4PY_TEST_SPAWN=0` is mpi4py's own switch for an MPI that cannot start processes. With it, mpi4py skips the tests that call `MPI_Comm_spawn`, which fails with `MPI_ERR_SPAWN` in the stub. Without it, the process-pool tests in `test_util_pool` wait forever for workers that never start, until the script stops them after `--timeout` seconds.
 
 The script prints one line per module and writes a log for each module and `summary.json` to the `--out` directory. With `--markdown FILE`, it also writes the results as a Markdown table. It exits with status 0 only when every module passes. Use `--select` to run only some modules, for example `--select 'cco|p2p'`.
 

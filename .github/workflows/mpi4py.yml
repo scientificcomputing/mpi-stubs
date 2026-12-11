@@ -59,6 +59,10 @@ jobs:
     # The script exits with status 1 when any test fails. This step ignores that status, so the job
     # passes.
     - name: Run the mpi4py test suite
+      # The stub cannot start processes, so MPI_Comm_spawn fails. mpi4py's own switch skips the
+      # tests that spawn; without it, mpi4py.futures waits forever for workers that never start.
+      env:
+        MPI4PY_TEST_SPAWN: "0"
       run: |
         python tools/run_mpi4py.py "mpi4py-$MPI4PY_VERSION" --out mpi4py-results \
           --markdown mpi4py-results/report.md || true
