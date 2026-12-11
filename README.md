@@ -61,6 +61,33 @@ mpiexec -n 4 ./my_program
 
 If you are building a CMake project that calls `find_package(MPI)`, ensure your Python environment is active. CMake will automatically discover the `mpicc` and `mpicxx` compilers in your `PATH` and configure your project to build against the stubs.
 
+## 🧪 Testing
+
+### C tests
+
+The C tests build only when `BUILD_TESTING` is on:
+
+```bash
+cmake -B build -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+### mpi4py test suite
+
+[mpi4py](https://github.com/mpi4py/mpi4py)'s test suite checks a large part of the MPI standard from Python. The script [`tools/run_mpi4py.py`](tools/run_mpi4py.py) runs it against the stub. It runs each test module in its own process, so a crash or a hang in one module does not stop the others. It needs an mpi4py source tree, for its tests, and mpi4py built against the stub:
+
+```bash
+python -m pip download --no-deps --no-binary mpi4py mpi4py==4.1.2
+tar xf mpi4py-4.1.2.tar.gz
+MPICC=<prefix>/bin/mpicc python -m pip install --no-cache-dir --no-binary mpi4py mpi4py-4.1.2.tar.gz
+python tools/run_mpi4py.py mpi4py-4.1.2 --out mpi4py-results
+```
+
+The script prints one line per module and writes a log for each module and `summary.json` to the `--out` directory. With `--markdown FILE`, it also writes the results as a Markdown table. It exits with status 0 only when every module passes. Use `--select` to run only some modules, for example `--select 'cco|p2p'`.
+
+The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linux for every pull request and every push to `main`. It reports the results in the job summary and in a warning on the run, and uploads the logs. The job passes even when tests fail, so it never blocks a merge.
+
 ## ⚙️ Implementation Details
 
 * **Communicators & Ranks**: All valid communicators map to a size of 1 and a rank of 0.

@@ -58,3 +58,5 @@ Mkfile.old
 dkms.conf
 
 # End of https://www.toptal.com/developers/gitignore/api/c
+# Output of tools/run_mpi4py.py
+mpi4py-results/

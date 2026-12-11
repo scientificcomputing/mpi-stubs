@@ -1,0 +1,96 @@
+name: mpi4py test suite (report only)
+
+# Runs mpi4py's test suite against the stub and reports the results. The job passes even when tests
+# fail, because the suite does not pass against the stub yet. It reports the numbers in the job
+# summary and in a warning on the run, and uploads the logs.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MPI4PY_VERSION: "4.1.2"
+  STUB_PREFIX: ${{ github.workspace }}/stub-install
+
+jobs:
+  mpi4py:
+    name: mpi4py suite (Linux, report only)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake gcc g++ gfortran ninja-build
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.13"
+
+    - name: Build and install the stub
+      run: |
+        cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$STUB_PREFIX"
+        cmake --build build
+        cmake --install build
+
+    # The source distribution has the test suite, which the wheel does not.
+    - name: Build mpi4py against the stub
+      run: |
+        python -m pip download --no-deps --no-binary mpi4py --dest sdist "mpi4py==$MPI4PY_VERSION"
+        tar xf "sdist/mpi4py-$MPI4PY_VERSION.tar.gz"
+        MPICC="$STUB_PREFIX/bin/mpicc" python -m pip install --no-cache-dir --no-binary mpi4py \
+          "sdist/mpi4py-$MPI4PY_VERSION.tar.gz"
+        python -c "from mpi4py import MPI; print(MPI.Get_library_version())"
+
+    # The script exits with status 1 when any test fails. This step ignores that status, so the job
+    # passes.
+    - name: Run the mpi4py test suite
+      run: |
+        python tools/run_mpi4py.py "mpi4py-$MPI4PY_VERSION" --out mpi4py-results \
+          --markdown mpi4py-results/report.md || true
+
+    - name: Report the results
+      if: always()
+      run: |
+        if [ ! -f mpi4py-results/summary.json ]; then
+          echo "::warning title=mpi4py suite::The test suite did not run to the end."
+          exit 0
+        fi
+        {
+          echo "## mpi4py $MPI4PY_VERSION test suite against the stub"
+          echo
+          cat mpi4py-results/report.md
+        } >> "$GITHUB_STEP_SUMMARY"
+        python - <<'EOF'
+        import json
+        results = json.load(open("mpi4py-results/summary.json"))
+        failing = sum(r["failing"] for r in results.values())
+        crashed = sum(1 for r in results.values() if r.get("crash"))
+        timed_out = sum(1 for r in results.values() if r["exit"] == "timeout")
+        passing = sum(1 for r in results.values()
+                      if r["exit"] == 0 and r["failing"] == 0 and r["thread_exc"] == 0)
+        print(f"::warning title=mpi4py suite::{passing} of {len(results)} modules pass. "
+              f"{failing} failing tests, {crashed} crashed modules, {timed_out} timed out.")
+        EOF
+
+    - name: Upload the logs
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: mpi4py-results
+        path: mpi4py-results/
+        if-no-files-found: ignore
