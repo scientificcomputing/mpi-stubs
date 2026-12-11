@@ -54,3 +54,8 @@ endforeach()
 mpi_stubs_add_test_executable(test_neighbor_cancel test_neighbor_cancel.c)
 add_test(NAME NeighborAndCancel COMMAND test_neighbor_cancel)
 set_tests_properties(NeighborAndCancel PROPERTIES LABELS "stub")
+
+# Rooted collectives: a root that is not a rank gives MPI_ERR_ROOT before any buffer is read.
+# Portable: the test needs one process and sets MPI_ERRORS_RETURN.
+mpi_stubs_add_test_executable(test_collective_root test_collective_root.c)
+add_test(NAME CollectiveRoot COMMAND test_collective_root)
