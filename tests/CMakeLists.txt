@@ -51,6 +51,7 @@ endforeach()
 # Request cancellation, status fields, and dist-graph degrees and neighbourhood collectives.
 # Stub-specific: one test builds a dist-graph whose in-degree exceeds its out-degree, which
 # another MPI may reject or deadlock on, and one test sizes its loop to the stub's request queue.
+# Others expect the stub's error codes, and one uses up all of the stub's communicator ids.
 mpi_stubs_add_test_executable(test_neighbor_cancel test_neighbor_cancel.c)
 add_test(NAME NeighborAndCancel COMMAND test_neighbor_cancel)
 set_tests_properties(NeighborAndCancel PROPERTIES LABELS "stub")
@@ -59,3 +60,8 @@ set_tests_properties(NeighborAndCancel PROPERTIES LABELS "stub")
 # Portable: the test needs one process and sets MPI_ERRORS_RETURN.
 mpi_stubs_add_test_executable(test_collective_root test_collective_root.c)
 add_test(NAME CollectiveRoot COMMAND test_collective_root)
+
+# Cartesian, graph and distributed-graph topologies: the queries, and the neighbourhood
+# collectives on them. Portable: the test needs one process and sets MPI_ERRORS_RETURN.
+mpi_stubs_add_test_executable(test_topology test_topology.c)
+add_test(NAME Topology COMMAND test_topology)

@@ -56,13 +56,81 @@ static void safe_memcpy(void *dst, const void *src, size_t size) {
 
 /* --- Communicators --- */
 #define MAX_COMM_IDS 65536
-/* In-degree and out-degree of each graph or distributed-graph communicator. Every
- * neighbour of a single process is the process itself, so the stub stores the degrees
- * and not the neighbour ranks. */
-static int comm_indegree[MAX_COMM_IDS] = {0};
-static int comm_outdegree[MAX_COMM_IDS] = {0};
+
+/* The virtual topology of a communicator: a Cartesian grid, a graph or a distributed
+ * graph. Because every communicator has one process, each neighbour is rank 0 or
+ * MPI_PROC_NULL. The stub still keeps the arrays the caller passed, because the query
+ * functions (MPI_Cart_get, MPI_Graph_get, MPI_Dist_graph_neighbors) must return them. */
+struct comm_topo {
+    int kind;                         /* MPI_CART, MPI_GRAPH or MPI_DIST_GRAPH */
+    int ndims;                        /* MPI_CART: every dims[d] is 1 */
+    int *dims, *periods;
+    int nnodes, nedges;               /* MPI_GRAPH: nnodes is 1 */
+    int *index, *edges;
+    int indegree, outdegree;          /* MPI_DIST_GRAPH: every neighbour is rank 0 */
+    int *sources, *destinations;
+    int weighted;
+    int *sourceweights, *destweights; /* NULL when the graph is unweighted */
+};
+static struct comm_topo *comm_topos[MAX_COMM_IDS];
 static int comm_active[MAX_COMM_IDS] = {0};
 static int next_comm_id = HANDLE_OFFSET;
+
+static void topo_free(struct comm_topo *t) {
+    if (!t) return;
+    free(t->dims); free(t->periods); free(t->index); free(t->edges);
+    free(t->sources); free(t->destinations); free(t->sourceweights); free(t->destweights);
+    free(t);
+}
+
+/* Copy n ints into a new array. *dst is NULL when n is 0. Returns 0 if malloc fails. */
+static int copy_ints(int **dst, const int *src, int n) {
+    *dst = NULL;
+    if (n <= 0 || src == NULL) return 1;
+    *dst = (int *)malloc((size_t)n * sizeof(int));
+    if (!*dst) return 0;
+    memcpy(*dst, src, (size_t)n * sizeof(int));
+    return 1;
+}
+
+static struct comm_topo *topo_dup(const struct comm_topo *t) {
+    struct comm_topo *c = (struct comm_topo *)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    *c = *t;
+    c->dims = c->periods = c->index = c->edges = NULL;
+    c->sources = c->destinations = c->sourceweights = c->destweights = NULL;
+    if (copy_ints(&c->dims, t->dims, t->ndims) && copy_ints(&c->periods, t->periods, t->ndims)
+        && copy_ints(&c->index, t->index, t->nnodes) && copy_ints(&c->edges, t->edges, t->nedges)
+        && copy_ints(&c->sources, t->sources, t->indegree)
+        && copy_ints(&c->destinations, t->destinations, t->outdegree)
+        && copy_ints(&c->sourceweights, t->sourceweights, t->indegree)
+        && copy_ints(&c->destweights, t->destweights, t->outdegree))
+        return c;
+    topo_free(c);
+    return NULL;
+}
+
+static int comm_index(MPI_Comm comm) {
+    int cid = (int)(intptr_t)comm;
+    return (cid >= 0 && cid < MAX_COMM_IDS) ? cid : -1;
+}
+
+/* The topology of comm, or NULL if comm has none. */
+static const struct comm_topo *comm_topology(MPI_Comm comm) {
+    int cid = comm_index(comm);
+    return cid < 0 ? NULL : comm_topos[cid];
+}
+
+/* The topology of comm if it has the given kind, or NULL. */
+static const struct comm_topo *comm_topology_of_kind(MPI_Comm comm, int kind) {
+    const struct comm_topo *t = comm_topology(comm);
+    return (t && t->kind == kind) ? t : NULL;
+}
+
+static void set_comm_topology(int cid, struct comm_topo *t) {
+    topo_free(comm_topos[cid]);
+    comm_topos[cid] = t;
+}
 
 #define MAX_COMM_ATTRS 2048
 static struct {
@@ -74,23 +142,60 @@ static int num_comm_attrs = 0;
 
 #define MAX_WINS 2048
 
-static int allocate_comm_id() {
+/* Mark a free communicator id as active and return it, or return -1 if every id is in use. */
+static int find_free_comm_id(void) {
     for (int i = 0; i < MAX_COMM_IDS; i++) {
         int id = next_comm_id++;
         if (next_comm_id >= MAX_COMM_IDS) next_comm_id = HANDLE_OFFSET;
-        if (!comm_active[id]) { comm_active[id] = 1; comm_indegree[id] = 0; comm_outdegree[id] = 0; return id; }
+        if (!comm_active[id]) { comm_active[id] = 1; set_comm_topology(id, NULL); return id; }
     }
-    return HANDLE_OFFSET;
+    return -1;
 }
 
-/* Return the number of blocks that a neighbourhood collective exchanges on comm. Block j
- * goes to destination j and arrives from source j, and both are the calling process.
- * The function returns min(indegree, outdegree), so the collective reads no send array
- * and no receive array past its end. */
-static int neighbor_pairs(MPI_Comm comm) {
-    int cid = (int)(intptr_t)comm;
-    if (cid < 0 || cid >= MAX_COMM_IDS) return 0;
-    return comm_indegree[cid] < comm_outdegree[cid] ? comm_indegree[cid] : comm_outdegree[cid];
+/* As find_free_comm_id, but when every id is in use, return HANDLE_OFFSET, the id of a
+ * live communicator. Only the constructors without a topology still use this fallback;
+ * code that stores state per id must call find_free_comm_id and handle -1. */
+static int allocate_comm_id() {
+    int id = find_free_comm_id();
+    return id < 0 ? HANDLE_OFFSET : id;
+}
+
+/* Create a communicator with topology t, which it takes ownership of. */
+static int create_topo_comm(struct comm_topo *t, MPI_Comm *newcomm) {
+    int cid = find_free_comm_id();
+    if (cid < 0) { topo_free(t); return MPI_ERR_INTERN; }
+    set_comm_topology(cid, t);
+    *newcomm = (MPI_Comm)(intptr_t)cid;
+    return MPI_SUCCESS;
+}
+
+/* The number of receive blocks (in-neighbours) and send blocks (out-neighbours) of a
+ * neighbourhood collective on a communicator with topology t. A Cartesian grid has two
+ * neighbours per dimension: first the one in the negative direction, then the one in the
+ * positive direction. A graph process has one neighbour per edge. */
+static void neighbor_counts(const struct comm_topo *t, int *nin, int *nout) {
+    switch (t->kind) {
+    case MPI_CART: *nin = *nout = 2 * t->ndims; break;
+    case MPI_GRAPH: *nin = *nout = t->nnodes > 0 ? t->index[0] : 0; break;
+    default: *nin = t->indegree; *nout = t->outdegree; break;
+    }
+}
+
+/* The send block whose message arrives in receive block i, or -1 if none arrives.
+ *
+ * In a Cartesian grid, receive block 2d comes from the neighbour in the negative
+ * direction of dimension d. That neighbour sent the message as its block 2d+1, towards
+ * its positive direction, and vice versa. With one process the neighbour is the process
+ * itself in a periodic dimension and MPI_PROC_NULL otherwise, so the blocks swap in
+ * pairs, or receive nothing. (MPI-5.0, section 9.6.2, defines the Cartesian case by code
+ * that sends block 2d to the negative neighbour and receives it in block 2d+1.)
+ *
+ * In a graph or distributed graph every edge joins rank 0 to itself, and the k-th message
+ * to rank 0 matches the k-th receive from rank 0, so block i receives send block i. With
+ * more in-edges than out-edges, the extra receive blocks get no message. */
+static int neighbor_source_block(const struct comm_topo *t, int i, int nout) {
+    if (t->kind == MPI_CART) return t->periods[i / 2] ? (i ^ 1) : -1;
+    return i < nout ? i : -1;
 }
 
 /* --- Data Types --- */
@@ -363,14 +468,92 @@ int MPI_Cancel(MPI_Request *request) {
     return MPI_SUCCESS;
 }
 
-int MPI_Cart_coords(MPI_Comm comm, int rank, int maxdims, int coords[]) { return MPI_SUCCESS; }
-int MPI_Cart_create(MPI_Comm comm_old, int ndims, const int dims[], const int periods[], int reorder, MPI_Comm *comm_cart) { if(comm_cart)*comm_cart=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Cart_get(MPI_Comm comm, int maxdims, int dims[], int periods[], int coords[]) { return MPI_SUCCESS; }
-int MPI_Cart_map(MPI_Comm comm, int ndims, const int dims[], const int periods[], int *newrank) { if(newrank)*newrank=0; return MPI_SUCCESS; }
-int MPI_Cart_rank(MPI_Comm comm, const int coords[], int *rank) { if(rank)*rank=0; return MPI_SUCCESS; }
-int MPI_Cart_shift(MPI_Comm comm, int direction, int disp, int *rank_source, int *rank_dest) { if(rank_source)*rank_source=0; if(rank_dest)*rank_dest=0; return MPI_SUCCESS; }
-int MPI_Cart_sub(MPI_Comm comm, const int remain_dims[], MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Cartdim_get(MPI_Comm comm, int *ndims) { if(ndims)*ndims=0; return MPI_SUCCESS; }
+int MPI_Cart_coords(MPI_Comm comm, int rank, int maxdims, int coords[]) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (rank != 0) return MPI_ERR_RANK;
+    for (int d = 0; d < maxdims && d < t->ndims; d++) coords[d] = 0;
+    return MPI_SUCCESS;
+}
+int MPI_Cart_create(MPI_Comm comm_old, int ndims, const int dims[], const int periods[], int reorder, MPI_Comm *comm_cart) {
+    if (!comm_cart) return MPI_ERR_ARG;
+    if (ndims < 0) return MPI_ERR_DIMS;
+    long long nprocs = 1;
+    for (int d = 0; d < ndims; d++) {
+        if (dims[d] < 0) return MPI_ERR_DIMS;
+        nprocs *= dims[d];
+        if (nprocs > 1) return MPI_ERR_ARG; /* the grid needs more processes than comm_old has */
+    }
+    if (nprocs == 0) { *comm_cart = MPI_COMM_NULL; return MPI_SUCCESS; } /* not in the grid */
+    struct comm_topo *t = (struct comm_topo *)calloc(1, sizeof(*t));
+    if (!t || !copy_ints(&t->dims, dims, ndims) || !copy_ints(&t->periods, periods, ndims)) { topo_free(t); return MPI_ERR_NO_MEM; }
+    t->kind = MPI_CART;
+    t->ndims = ndims;
+    for (int d = 0; d < ndims; d++) t->periods[d] = periods[d] != 0;
+    return create_topo_comm(t, comm_cart);
+}
+int MPI_Cart_get(MPI_Comm comm, int maxdims, int dims[], int periods[], int coords[]) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    for (int d = 0; d < maxdims && d < t->ndims; d++) { dims[d] = t->dims[d]; periods[d] = t->periods[d]; coords[d] = 0; }
+    return MPI_SUCCESS;
+}
+int MPI_Cart_map(MPI_Comm comm, int ndims, const int dims[], const int periods[], int *newrank) {
+    if (ndims < 0) return MPI_ERR_DIMS;
+    long long nprocs = 1;
+    for (int d = 0; d < ndims; d++) {
+        if (dims[d] < 0) return MPI_ERR_DIMS;
+        nprocs *= dims[d];
+        if (nprocs > 1) return MPI_ERR_ARG;
+    }
+    if (newrank) *newrank = nprocs == 1 ? 0 : MPI_UNDEFINED;
+    return MPI_SUCCESS;
+}
+int MPI_Cart_rank(MPI_Comm comm, const int coords[], int *rank) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    /* A periodic dimension wraps every coordinate to 0; a non-periodic one has only 0. */
+    for (int d = 0; d < t->ndims; d++)
+        if (!t->periods[d] && coords[d] != 0) return MPI_ERR_ARG;
+    if (rank) *rank = 0;
+    return MPI_SUCCESS;
+}
+int MPI_Cart_shift(MPI_Comm comm, int direction, int disp, int *rank_source, int *rank_dest) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (direction < 0 || direction >= t->ndims) return MPI_ERR_ARG;
+    /* Every dimension has length 1: a nonzero shift leaves the grid unless it wraps. */
+    int neighbor = (disp == 0 || t->periods[direction]) ? 0 : MPI_PROC_NULL;
+    if (rank_source) *rank_source = neighbor;
+    if (rank_dest) *rank_dest = neighbor;
+    return MPI_SUCCESS;
+}
+int MPI_Cart_sub(MPI_Comm comm, const int remain_dims[], MPI_Comm *newcomm) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (!newcomm) return MPI_ERR_ARG;
+    struct comm_topo *sub = (struct comm_topo *)calloc(1, sizeof(*sub));
+    if (!sub) return MPI_ERR_NO_MEM;
+    sub->kind = MPI_CART;
+    if (t->ndims > 0) {
+        sub->dims = (int *)malloc((size_t)t->ndims * sizeof(int));
+        sub->periods = (int *)malloc((size_t)t->ndims * sizeof(int));
+        if (!sub->dims || !sub->periods) { topo_free(sub); return MPI_ERR_NO_MEM; }
+    }
+    for (int d = 0; d < t->ndims; d++) {
+        if (!remain_dims[d]) continue;
+        sub->dims[sub->ndims] = t->dims[d];
+        sub->periods[sub->ndims] = t->periods[d];
+        sub->ndims++;
+    }
+    return create_topo_comm(sub, newcomm);
+}
+int MPI_Cartdim_get(MPI_Comm comm, int *ndims) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (ndims) *ndims = t->ndims;
+    return MPI_SUCCESS;
+}
 
 int MPI_Close_port(const char *port_name) { return MPI_SUCCESS; }
 int MPI_Comm_accept(const char *port_name, MPI_Info info, int root, MPI_Comm comm, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
@@ -389,10 +572,39 @@ int MPI_Comm_detach_buffer(MPI_Comm comm, void *buffer_addr, int *size) { if(siz
 int MPI_Comm_detach_buffer_c(MPI_Comm comm, void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
 int MPI_Comm_disconnect(MPI_Comm *comm) { if(comm)*comm=MPI_COMM_NULL; return MPI_SUCCESS; }
 
-int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) { if(newcomm){ int new_cid=allocate_comm_id(); *newcomm=(MPI_Comm)(intptr_t)new_cid; int c=(int)(intptr_t)comm; if(new_cid<MAX_COMM_IDS&&c>=0&&c<MAX_COMM_IDS){ comm_indegree[new_cid]=comm_indegree[c]; comm_outdegree[new_cid]=comm_outdegree[c]; } duplicate_comm_attributes(c,new_cid,comm,*newcomm); } return MPI_SUCCESS; }
+int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
+    if (!newcomm) return MPI_SUCCESS;
+    /* The duplicate keeps the topology of comm. */
+    const struct comm_topo *t = comm_topology(comm);
+    struct comm_topo *copy = NULL;
+    if (t && !(copy = topo_dup(t))) return MPI_ERR_NO_MEM;
+    int new_cid = find_free_comm_id();
+    if (new_cid < 0) { topo_free(copy); return MPI_ERR_INTERN; }
+    *newcomm = (MPI_Comm)(intptr_t)new_cid;
+    set_comm_topology(new_cid, copy);
+    int c = (int)(intptr_t)comm;
+    duplicate_comm_attributes(c, new_cid, comm, *newcomm);
+    return MPI_SUCCESS;
+}
 int MPI_Comm_dup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm) { return MPI_Comm_dup(comm, newcomm); }
 int MPI_Comm_flush_buffer(MPI_Comm comm) { return MPI_SUCCESS; }
-int MPI_Comm_free(MPI_Comm *comm) { if(comm&&*comm!=MPI_COMM_NULL){ int c=(int)(intptr_t)*comm; if(c>=0&&c<MAX_COMM_IDS) comm_active[c]=0; extern int num_comm_attrs; for(int i=0;i<MAX_COMM_ATTRS;i++){ if(comm_attrs[i].comm==c){ int kv=comm_attrs[i].keyval; void* val=comm_attrs[i].attr_val; comm_attrs[i].comm=0; if(kv<MAX_KEYVALS&&keyval_registry[kv].delete_fn&&keyval_registry[kv].delete_fn!=MPI_COMM_NULL_DELETE_FN) keyval_registry[kv].delete_fn(*comm,kv,val,keyval_registry[kv].extra_state); } } *comm=MPI_COMM_NULL; } return MPI_SUCCESS; }
+int MPI_Comm_free(MPI_Comm *comm) {
+    if (!comm || *comm == MPI_COMM_NULL) return MPI_SUCCESS;
+    int c = (int)(intptr_t)*comm;
+    /* The attribute delete callbacks run first, because the communicator, including its
+     * topology, must stay valid inside them. */
+    for (int i = 0; i < MAX_COMM_ATTRS; i++) {
+        if (comm_attrs[i].comm != c) continue;
+        int kv = comm_attrs[i].keyval;
+        void *val = comm_attrs[i].attr_val;
+        comm_attrs[i].comm = 0;
+        if (kv < MAX_KEYVALS && keyval_registry[kv].delete_fn && keyval_registry[kv].delete_fn != MPI_COMM_NULL_DELETE_FN)
+            keyval_registry[kv].delete_fn(*comm, kv, val, keyval_registry[kv].extra_state);
+    }
+    if (c >= 0 && c < MAX_COMM_IDS) { comm_active[c] = 0; set_comm_topology(c, NULL); }
+    *comm = MPI_COMM_NULL;
+    return MPI_SUCCESS;
+}
 int MPI_Comm_free_keyval(int *comm_keyval) { if(comm_keyval)*comm_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
 int MPI_Comm_get_attr(MPI_Comm comm, int comm_keyval, void *attribute_val, int *flag) { static int tag_ub=32767, host=MPI_PROC_NULL, io=MPI_ANY_SOURCE, wtime_is_global=1; if(comm_keyval==MPI_TAG_UB){ *(void**)attribute_val=&tag_ub; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_HOST){ *(void**)attribute_val=&host; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_IO){ *(void**)attribute_val=&io; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_WTIME_IS_GLOBAL){ *(void**)attribute_val=&wtime_is_global; *flag=1; return MPI_SUCCESS; } int c=(int)(intptr_t)comm; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ *(void**)attribute_val=comm_attrs[i].attr_val; *flag=1; return MPI_SUCCESS; } } *flag=0; return MPI_SUCCESS; }
 int MPI_Comm_get_errhandler(MPI_Comm comm, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
@@ -419,11 +631,139 @@ int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, M
 int MPI_Comm_test_inter(MPI_Comm comm, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
 
 int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Dims_create(int nnodes, int ndims, int dims[]) { return MPI_SUCCESS; }
-int MPI_Dist_graph_create(MPI_Comm comm_old, int n, const int sources[], const int degrees[], const int destinations[], const int weights[], MPI_Info info, int reorder, MPI_Comm *comm_dist_graph) { int cid=allocate_comm_id(); int nedges=0; for(int i=0;i<n;i++) nedges+=degrees[i]; if(cid<MAX_COMM_IDS){ comm_indegree[cid]=nedges; comm_outdegree[cid]=nedges; } if(comm_dist_graph)*comm_dist_graph=(MPI_Comm)(intptr_t)cid; return MPI_SUCCESS; }
-int MPI_Dist_graph_create_adjacent(MPI_Comm comm_old, int indegree, const int sources[], const int sourceweights[], int outdegree, const int destinations[], const int destweights[], MPI_Info info, int reorder, MPI_Comm *comm_dist_graph) { int cid=allocate_comm_id(); if(cid<MAX_COMM_IDS){ comm_indegree[cid]=indegree; comm_outdegree[cid]=outdegree; } if(comm_dist_graph)*comm_dist_graph=(MPI_Comm)(intptr_t)cid; return MPI_SUCCESS; }
-int MPI_Dist_graph_neighbors(MPI_Comm comm, int maxindegree, int sources[], int sourceweights[], int maxoutdegree, int destinations[], int destweights[]) { int cid=(int)(intptr_t)comm; int indeg=(cid>=0&&cid<MAX_COMM_IDS)?comm_indegree[cid]:0; int outdeg=(cid>=0&&cid<MAX_COMM_IDS)?comm_outdegree[cid]:0; for(int i=0;i<maxindegree&&i<indeg;i++){ sources[i]=0; if(sourceweights&&sourceweights!=MPI_UNWEIGHTED)sourceweights[i]=1; } for(int i=0;i<maxoutdegree&&i<outdeg;i++){ destinations[i]=0; if(destweights&&destweights!=MPI_UNWEIGHTED)destweights[i]=1; } return MPI_SUCCESS; }
-int MPI_Dist_graph_neighbors_count(MPI_Comm comm, int *indegree, int *outdegree, int *weighted) { int cid=(int)(intptr_t)comm; int ok=(cid>=0&&cid<MAX_COMM_IDS); if(indegree)*indegree=ok?comm_indegree[cid]:0; if(outdegree)*outdegree=ok?comm_outdegree[cid]:0; if(weighted)*weighted=0; return MPI_SUCCESS; }
+/* Search for the most balanced way to write rest as a product of the m factors f[k..m-1],
+ * each at most f[k-1], in non-increasing order. "Most balanced" means the smallest
+ * difference between the largest and the smallest factor; among equally balanced splits,
+ * the one with the smallest largest factor wins, because the search tries it first.
+ * divs holds the divisors of the original number in increasing order. */
+static void dims_search(const int *divs, int ndivs, int rest, int k, int m, int *f, int *best, int *best_spread) {
+    if (k == m - 1) {
+        if (k > 0 && rest > f[k - 1]) return;
+        f[k] = rest;
+        int spread = f[0] - f[m - 1];
+        if (*best_spread < 0 || spread < *best_spread) {
+            *best_spread = spread;
+            for (int j = 0; j < m; j++) best[j] = f[j];
+        }
+        return;
+    }
+    for (int i = 0; i < ndivs; i++) {
+        int d = divs[i];
+        if (k > 0 && d > f[k - 1]) break;
+        if (rest % d != 0) continue;
+        /* The m - k remaining factors are at most d, so d^(m-k) must reach rest. */
+        long long reach = 1;
+        for (int j = 0; j < m - k && reach < rest; j++) reach *= d;
+        if (reach < rest) continue;
+        /* With f[0] fixed, the spread is at least f[0] - d. */
+        if (*best_spread >= 0 && (k == 0 ? 0 : f[0] - d) > *best_spread) continue;
+        f[k] = d;
+        dims_search(divs, ndivs, rest / d, k + 1, m, f, best, best_spread);
+    }
+}
+
+int MPI_Dims_create(int nnodes, int ndims, int dims[]) {
+    if (ndims < 0) return MPI_ERR_DIMS;
+    if (nnodes < 1) return MPI_ERR_ARG;
+    long long fixed = 1;
+    int nfree = 0;
+    for (int d = 0; d < ndims; d++) {
+        if (dims[d] < 0) return MPI_ERR_DIMS;
+        if (dims[d] == 0) { nfree++; continue; }
+        fixed *= dims[d];
+        /* Stop before the product can overflow: it may never exceed nnodes. */
+        if (fixed > nnodes) return MPI_ERR_DIMS;
+    }
+    if (nnodes % fixed != 0) return MPI_ERR_DIMS;
+    int rest = (int)(nnodes / fixed);
+    if (nfree == 0) return rest == 1 ? MPI_SUCCESS : MPI_ERR_DIMS;
+    /* The divisors of rest in increasing order (an int has at most 1600 of them). */
+    int *divs = (int *)malloc(2 * 1600 * sizeof(int));
+    int *f = (int *)malloc((size_t)nfree * sizeof(int));
+    int *best = (int *)malloc((size_t)nfree * sizeof(int));
+    if (!divs || !f || !best) { free(divs); free(f); free(best); return MPI_ERR_NO_MEM; }
+    int nsmall = 0, nlarge = 0, *large = divs + 1600;
+    for (long long d = 1; d * d <= rest; d++) {
+        if (rest % d != 0) continue;
+        divs[nsmall++] = (int)d;
+        if (d * d != rest) large[nlarge++] = (int)(rest / d);
+    }
+    for (int i = nlarge - 1; i >= 0; i--) divs[nsmall++] = large[i];
+    int best_spread = -1;
+    dims_search(divs, nsmall, rest, 0, nfree, f, best, &best_spread);
+    for (int d = 0, k = 0; d < ndims; d++) if (dims[d] == 0) dims[d] = best[k++];
+    free(divs); free(f); free(best);
+    return MPI_SUCCESS;
+}
+int MPI_Dist_graph_create(MPI_Comm comm_old, int n, const int sources[], const int degrees[], const int destinations[], const int weights[], MPI_Info info, int reorder, MPI_Comm *comm_dist_graph) {
+    if (!comm_dist_graph || n < 0) return MPI_ERR_ARG;
+    /* Every edge joins rank 0 to itself, so rank 0 is the source and the destination of
+     * all of them, in the order given. */
+    int nedges = 0;
+    for (int i = 0; i < n; i++) {
+        if (degrees[i] < 0) return MPI_ERR_ARG;
+        if (sources[i] != 0) return MPI_ERR_RANK;
+        nedges += degrees[i];
+    }
+    for (int e = 0; e < nedges; e++) if (destinations[e] != 0) return MPI_ERR_RANK;
+    struct comm_topo *t = (struct comm_topo *)calloc(1, sizeof(*t));
+    if (!t) return MPI_ERR_NO_MEM;
+    t->kind = MPI_DIST_GRAPH;
+    t->indegree = t->outdegree = nedges;
+    t->weighted = weights != MPI_UNWEIGHTED;
+    int ok = copy_ints(&t->destinations, destinations, nedges);
+    if (ok && nedges > 0) {
+        /* The in-edges, in the same order: the source of edge e. */
+        ok = (t->sources = (int *)malloc((size_t)nedges * sizeof(int))) != NULL;
+        for (int i = 0, e = 0; ok && i < n; i++)
+            for (int k = 0; k < degrees[i]; k++) t->sources[e++] = sources[i];
+    }
+    if (ok && t->weighted && weights != MPI_WEIGHTS_EMPTY)
+        ok = copy_ints(&t->sourceweights, weights, nedges) && copy_ints(&t->destweights, weights, nedges);
+    if (!ok) { topo_free(t); return MPI_ERR_NO_MEM; }
+    return create_topo_comm(t, comm_dist_graph);
+}
+int MPI_Dist_graph_create_adjacent(MPI_Comm comm_old, int indegree, const int sources[], const int sourceweights[], int outdegree, const int destinations[], const int destweights[], MPI_Info info, int reorder, MPI_Comm *comm_dist_graph) {
+    if (!comm_dist_graph || indegree < 0 || outdegree < 0) return MPI_ERR_ARG;
+    for (int i = 0; i < indegree; i++) if (sources[i] != 0) return MPI_ERR_RANK;
+    for (int i = 0; i < outdegree; i++) if (destinations[i] != 0) return MPI_ERR_RANK;
+    struct comm_topo *t = (struct comm_topo *)calloc(1, sizeof(*t));
+    if (!t) return MPI_ERR_NO_MEM;
+    t->kind = MPI_DIST_GRAPH;
+    t->indegree = indegree;
+    t->outdegree = outdegree;
+    t->weighted = sourceweights != MPI_UNWEIGHTED && destweights != MPI_UNWEIGHTED;
+    int ok = copy_ints(&t->sources, sources, indegree) && copy_ints(&t->destinations, destinations, outdegree);
+    if (ok && t->weighted) {
+        if (sourceweights != MPI_WEIGHTS_EMPTY) ok = copy_ints(&t->sourceweights, sourceweights, indegree);
+        if (ok && destweights != MPI_WEIGHTS_EMPTY) ok = copy_ints(&t->destweights, destweights, outdegree);
+    }
+    if (!ok) { topo_free(t); return MPI_ERR_NO_MEM; }
+    return create_topo_comm(t, comm_dist_graph);
+}
+int MPI_Dist_graph_neighbors(MPI_Comm comm, int maxindegree, int sources[], int sourceweights[], int maxoutdegree, int destinations[], int destweights[]) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_DIST_GRAPH);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    int want_sw = t->sourceweights && sourceweights && sourceweights != MPI_UNWEIGHTED;
+    int want_dw = t->destweights && destweights && destweights != MPI_UNWEIGHTED;
+    for (int i = 0; i < maxindegree && i < t->indegree; i++) {
+        sources[i] = t->sources[i];
+        if (want_sw) sourceweights[i] = t->sourceweights[i];
+    }
+    for (int i = 0; i < maxoutdegree && i < t->outdegree; i++) {
+        destinations[i] = t->destinations[i];
+        if (want_dw) destweights[i] = t->destweights[i];
+    }
+    return MPI_SUCCESS;
+}
+int MPI_Dist_graph_neighbors_count(MPI_Comm comm, int *indegree, int *outdegree, int *weighted) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_DIST_GRAPH);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (indegree) *indegree = t->indegree;
+    if (outdegree) *outdegree = t->outdegree;
+    if (weighted) *weighted = t->weighted;
+    return MPI_SUCCESS;
+}
 
 int MPI_Errhandler_free(MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
 int MPI_Error_class(int errorcode, int *errorclass) { if(errorclass)*errorclass=errorcode; return MPI_SUCCESS; }
@@ -586,12 +926,54 @@ int MPI_Get_library_version(char *version, int *resultlen) { const char *ver="MP
 int MPI_Get_processor_name(char *name, int *resultlen) { const char* host="localhost"; if(name)strncpy(name,host,MPI_MAX_PROCESSOR_NAME); if(resultlen)*resultlen=strlen(host); return MPI_SUCCESS; }
 int MPI_Get_version(int *version, int *subversion) { if(version)*version=5; if(subversion)*subversion=0; return MPI_SUCCESS; }
 
-int MPI_Graph_create(MPI_Comm comm_old, int nnodes, const int indx[], const int edges[], int reorder, MPI_Comm *comm_graph) { int cid=allocate_comm_id(); if(cid<MAX_COMM_IDS){ comm_indegree[cid]=nnodes>0?indx[0]:0; comm_outdegree[cid]=comm_indegree[cid]; } if(comm_graph)*comm_graph=(MPI_Comm)(intptr_t)cid; return MPI_SUCCESS; }
-int MPI_Graph_get(MPI_Comm comm, int maxindex, int maxedges, int indx[], int edges[]) { return MPI_SUCCESS; }
-int MPI_Graph_map(MPI_Comm comm, int nnodes, const int indx[], const int edges[], int *newrank) { if(newrank)*newrank=0; return MPI_SUCCESS; }
-int MPI_Graph_neighbors(MPI_Comm comm, int rank, int maxneighbors, int neighbors[]) { int cid=(int)(intptr_t)comm; int deg=(cid>=0&&cid<MAX_COMM_IDS)?comm_indegree[cid]:0; for(int i=0;i<maxneighbors&&i<deg;i++)if(neighbors)neighbors[i]=0; return MPI_SUCCESS; }
-int MPI_Graph_neighbors_count(MPI_Comm comm, int rank, int *nneighbors) { int cid=(int)(intptr_t)comm; if(nneighbors)*nneighbors=(cid>=0&&cid<MAX_COMM_IDS)?comm_indegree[cid]:0; return MPI_SUCCESS; }
-int MPI_Graphdims_get(MPI_Comm comm, int *nnodes, int *nedges) { if(nnodes)*nnodes=0; if(nedges)*nedges=0; return MPI_SUCCESS; }
+int MPI_Graph_create(MPI_Comm comm_old, int nnodes, const int indx[], const int edges[], int reorder, MPI_Comm *comm_graph) {
+    if (!comm_graph) return MPI_ERR_ARG;
+    if (nnodes < 0 || nnodes > 1) return MPI_ERR_ARG; /* more nodes than comm_old has processes */
+    if (nnodes == 0) { *comm_graph = MPI_COMM_NULL; return MPI_SUCCESS; }
+    int nedges = indx[nnodes - 1];
+    if (nedges < 0) return MPI_ERR_ARG;
+    for (int e = 0; e < nedges; e++)
+        if (edges[e] < 0 || edges[e] >= nnodes) return MPI_ERR_ARG;
+    struct comm_topo *t = (struct comm_topo *)calloc(1, sizeof(*t));
+    if (!t || !copy_ints(&t->index, indx, nnodes) || !copy_ints(&t->edges, edges, nedges)) { topo_free(t); return MPI_ERR_NO_MEM; }
+    t->kind = MPI_GRAPH;
+    t->nnodes = nnodes;
+    t->nedges = nedges;
+    return create_topo_comm(t, comm_graph);
+}
+int MPI_Graph_get(MPI_Comm comm, int maxindex, int maxedges, int indx[], int edges[]) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_GRAPH);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    for (int i = 0; i < maxindex && i < t->nnodes; i++) indx[i] = t->index[i];
+    for (int e = 0; e < maxedges && e < t->nedges; e++) edges[e] = t->edges[e];
+    return MPI_SUCCESS;
+}
+int MPI_Graph_map(MPI_Comm comm, int nnodes, const int indx[], const int edges[], int *newrank) {
+    if (nnodes < 0 || nnodes > 1) return MPI_ERR_ARG;
+    if (newrank) *newrank = nnodes == 1 ? 0 : MPI_UNDEFINED;
+    return MPI_SUCCESS;
+}
+int MPI_Graph_neighbors(MPI_Comm comm, int rank, int maxneighbors, int neighbors[]) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_GRAPH);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (rank != 0) return MPI_ERR_RANK;
+    for (int e = 0; e < maxneighbors && e < t->index[0]; e++) neighbors[e] = t->edges[e];
+    return MPI_SUCCESS;
+}
+int MPI_Graph_neighbors_count(MPI_Comm comm, int rank, int *nneighbors) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_GRAPH);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (rank != 0) return MPI_ERR_RANK;
+    if (nneighbors) *nneighbors = t->index[0];
+    return MPI_SUCCESS;
+}
+int MPI_Graphdims_get(MPI_Comm comm, int *nnodes, int *nedges) {
+    const struct comm_topo *t = comm_topology_of_kind(comm, MPI_GRAPH);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (nnodes) *nnodes = t->nnodes;
+    if (nedges) *nedges = t->nedges;
+    return MPI_SUCCESS;
+}
 
 int MPI_Grequest_complete(MPI_Request request) { return MPI_SUCCESS; }
 int MPI_Grequest_start(MPI_Grequest_query_function *query_fn, MPI_Grequest_free_function *free_fn, MPI_Grequest_cancel_function *cancel_fn, void *extra_state, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
@@ -730,28 +1112,120 @@ int MPI_Mprobe(int source, int tag, MPI_Comm comm, MPI_Message *message, MPI_Sta
 int MPI_Mrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
 int MPI_Mrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
 
-int MPI_Neighbor_allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+i*recvcount*get_type_size(recvtype),act_sbuf,sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
-int MPI_Neighbor_allgather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+i*recvcount*get_type_size(recvtype),act_sbuf,sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
+/* One side, send or receive, of a neighbourhood collective. Block i holds nbr_count(s, i)
+ * elements of type nbr_type(s, i) and starts nbr_offset(s, i) bytes into buf. The fields
+ * left NULL fall back to the fixed count and type; the offset then follows from the
+ * displacements in elements, or from i * count * extent. */
+struct nbr_side {
+    const void *buf;
+    MPI_Count count;
+    MPI_Datatype type;
+    const int *counts_i; const MPI_Count *counts_c;
+    const int *displs_i; const MPI_Aint *displs_c;
+    const MPI_Datatype *types; /* alltoallw: displs_c are in bytes */
+    int same_block;            /* allgather send side: every block is the whole buffer */
+};
+
+static MPI_Count nbr_count(const struct nbr_side *s, int i) {
+    return s->counts_c ? s->counts_c[i] : s->counts_i ? s->counts_i[i] : s->count;
+}
+
+static MPI_Datatype nbr_type(const struct nbr_side *s, int i) { return s->types ? s->types[i] : s->type; }
+
+static MPI_Aint nbr_offset(const struct nbr_side *s, int i) {
+    if (s->same_block) return 0;
+    if (s->types) return s->displs_c[i];
+    MPI_Aint extent = get_type_extent(s->type);
+    if (s->displs_c) return s->displs_c[i] * extent;
+    if (s->displs_i) return (MPI_Aint)s->displs_i[i] * extent;
+    return (MPI_Aint)i * (MPI_Aint)s->count * extent;
+}
+
+/* Run a neighbourhood collective on comm: copy into each receive block the send block
+ * that neighbor_source_block() matches with it. A communicator without a topology gives
+ * MPI_ERR_TOPOLOGY, and MPI_IN_PLACE, which neighbourhood collectives do not allow, gives
+ * MPI_ERR_BUFFER. A send buffer that overlaps the receive buffer is erroneous too, but
+ * safe_memcpy copies with memmove, so the stub does not need to reject it. */
+static int neighbor_exchange(MPI_Comm comm, const struct nbr_side *send, const struct nbr_side *recv) {
+    const struct comm_topo *t = comm_topology(comm);
+    if (!t) return MPI_ERR_TOPOLOGY;
+    if (is_in_place(send->buf)) return MPI_ERR_BUFFER;
+    int nin, nout;
+    neighbor_counts(t, &nin, &nout);
+    for (int i = 0; i < nin; i++) {
+        int j = neighbor_source_block(t, i, nout);
+        if (j < 0) continue;
+        MPI_Datatype stype = nbr_type(send, j), rtype = nbr_type(recv, i);
+        size_t sbytes = (size_t)nbr_count(send, j) * (size_t)get_type_size(stype);
+        size_t rbytes = (size_t)nbr_count(recv, i) * (size_t)get_type_size(rtype);
+        /* Integer arithmetic: with MPI_BOTTOM (a null pointer) the offsets are absolute
+         * addresses, and adding them to a null pointer is undefined behaviour. */
+        const void *src = (const void *)((intptr_t)send->buf + get_type_lb(stype) + nbr_offset(send, j));
+        void *dst = (void *)((intptr_t)recv->buf + get_type_lb(rtype) + nbr_offset(recv, i));
+        safe_memcpy(dst, src, sbytes < rbytes ? sbytes : rbytes);
+    }
+    return MPI_SUCCESS;
+}
+
+int MPI_Neighbor_allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Neighbor_allgather_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm); }
+int MPI_Neighbor_allgather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = recvcount, .type = recvtype};
+    send.same_block = 1;
+    return neighbor_exchange(comm, &send, &recv);
+}
 int MPI_Neighbor_allgather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=2; r->sendbuf=sendbuf; r->sendcount=sendcount; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcount=recvcount; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
 int MPI_Neighbor_allgather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
-int MPI_Neighbor_allgatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm) { int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+displs[i]*get_type_extent(recvtype),act_sbuf,sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
-int MPI_Neighbor_allgatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm) { int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+displs[i]*get_type_extent(recvtype),act_sbuf,sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
+int MPI_Neighbor_allgatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
+    send.same_block = 1;
+    recv.counts_i = recvcounts; recv.displs_i = displs;
+    return neighbor_exchange(comm, &send, &recv);
+}
+int MPI_Neighbor_allgatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
+    send.same_block = 1;
+    recv.counts_c = recvcounts; recv.displs_c = displs;
+    return neighbor_exchange(comm, &send, &recv);
+}
 int MPI_Neighbor_allgatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Neighbor_allgatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
-int MPI_Neighbor_alltoall(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+i*recvcount*get_type_size(recvtype),(const char*)act_sbuf+i*sendcount*get_type_size(sendtype),recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Neighbor_alltoall_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+i*recvcount*get_type_size(recvtype),(const char*)act_sbuf+i*sendcount*get_type_size(sendtype),recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
+int MPI_Neighbor_alltoall(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Neighbor_alltoall_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm); }
+int MPI_Neighbor_alltoall_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = recvcount, .type = recvtype};
+    return neighbor_exchange(comm, &send, &recv);
+}
 int MPI_Neighbor_alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Neighbor_alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
-int MPI_Neighbor_alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { if(sendbuf==MPI_IN_PLACE||sendbuf==recvbuf)return MPI_SUCCESS; int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++){ size_t scpy=(size_t)sendcounts[i]*get_type_size(sendtype); size_t rcpy=(size_t)recvcounts[i]*get_type_size(recvtype); size_t cpy=scpy<rcpy?scpy:rcpy; if(cpy>0) safe_memcpy((char*)act_rbuf+((size_t)rdispls[i]*get_type_extent(recvtype)),(const char*)act_sbuf+((size_t)sdispls[i]*get_type_extent(sendtype)),cpy); } return MPI_SUCCESS; }
-int MPI_Neighbor_alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { if(sendbuf==MPI_IN_PLACE||sendbuf==recvbuf)return MPI_SUCCESS; int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); for(int i=0;i<degree;i++){ size_t scpy=(size_t)(sendcounts?sendcounts[i]:0)*get_type_size(sendtype); size_t rcpy=(size_t)(recvcounts?recvcounts[i]:0)*get_type_size(recvtype); size_t cpy=scpy<rcpy?scpy:rcpy; if(cpy>0) safe_memcpy((char*)act_rbuf+((size_t)(rdispls?rdispls[i]:0)*get_type_extent(recvtype)),(const char*)act_sbuf+((size_t)(sdispls?sdispls[i]:0)*get_type_extent(sendtype)),cpy); } return MPI_SUCCESS; }
+int MPI_Neighbor_alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = 0, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
+    send.counts_i = sendcounts; send.displs_i = sdispls;
+    recv.counts_i = recvcounts; recv.displs_i = rdispls;
+    return neighbor_exchange(comm, &send, &recv);
+}
+int MPI_Neighbor_alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = 0, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
+    send.counts_c = sendcounts; send.displs_c = sdispls;
+    recv.counts_c = recvcounts; recv.displs_c = rdispls;
+    return neighbor_exchange(comm, &send, &recv);
+}
 int MPI_Neighbor_alltoallv_init(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=1; r->is_large_count=0; r->sendbuf=sendbuf; r->sendcounts_i=sendcounts; r->sdispls_i=sdispls; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcounts_i=recvcounts; r->rdispls_i=rdispls; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
 int MPI_Neighbor_alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=1; r->is_large_count=1; r->sendbuf=sendbuf; r->sendcounts_c=sendcounts; r->sdispls_c=sdispls; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcounts_c=recvcounts; r->rdispls_c=rdispls; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
 
-int MPI_Neighbor_alltoallw(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { if(sendbuf==MPI_IN_PLACE)return MPI_SUCCESS; int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtypes?sendtypes[0]:MPI_BYTE); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtypes?recvtypes[0]:MPI_BYTE); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+rdispls[i],(const char*)act_sbuf+sdispls[i],recvcounts[i]*get_type_size(recvtypes[i])); return MPI_SUCCESS; }
-int MPI_Neighbor_alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { if(sendbuf==MPI_IN_PLACE)return MPI_SUCCESS; int degree=neighbor_pairs(comm); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtypes?sendtypes[0]:MPI_BYTE); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtypes?recvtypes[0]:MPI_BYTE); for(int i=0;i<degree;i++) safe_memcpy((char*)act_rbuf+rdispls[i],(const char*)act_sbuf+sdispls[i],recvcounts[i]*get_type_size(recvtypes[i])); return MPI_SUCCESS; }
+int MPI_Neighbor_alltoallw(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = 0, .type = MPI_BYTE}, recv = {.buf = recvbuf, .count = 0, .type = MPI_BYTE};
+    send.counts_i = sendcounts; send.displs_c = sdispls; send.types = sendtypes;
+    recv.counts_i = recvcounts; recv.displs_c = rdispls; recv.types = recvtypes;
+    return neighbor_exchange(comm, &send, &recv);
+}
+int MPI_Neighbor_alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) {
+    struct nbr_side send = {.buf = sendbuf, .count = 0, .type = MPI_BYTE}, recv = {.buf = recvbuf, .count = 0, .type = MPI_BYTE};
+    send.counts_c = sendcounts; send.displs_c = sdispls; send.types = sendtypes;
+    recv.counts_c = recvcounts; recv.displs_c = rdispls; recv.types = recvtypes;
+    return neighbor_exchange(comm, &send, &recv);
+}
 int MPI_Neighbor_alltoallw_init(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Neighbor_alltoallw_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
@@ -874,27 +1348,37 @@ int MPI_Ssend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int des
 int MPI_Ssend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,count,datatype,dest,tag,comm,request); }
 int MPI_Ssend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,(int)count,datatype,dest,tag,comm,request); }
 
-int MPI_Start(MPI_Request *request) { 
+int MPI_Start(MPI_Request *request) {
+    int err = MPI_SUCCESS;
     if(request && *request != MPI_REQUEST_NULL) {
         int rid = (int)(intptr_t)*request;
         if(rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ) {
             PersistReq *r = &persist_queue[rid - PERSIST_ID_OFFSET];
             if(!r->active) return MPI_SUCCESS;
             switch(r->coll_type) {
-                case 1: if(r->is_large_count) MPI_Neighbor_alltoallv_c(r->sendbuf, r->sendcounts_c, r->sdispls_c, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else MPI_Neighbor_alltoallv(r->sendbuf, r->sendcounts_i, r->sdispls_i, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
-                case 2: MPI_Neighbor_allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
-                case 3: MPI_Allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
-                case 4: if(r->is_large_count) MPI_Allgatherv_c(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else MPI_Allgatherv(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
-                case 5: MPI_Allreduce(r->sendbuf, r->recvbuf, r->sendcount, r->sendtype, r->op, r->comm); break;
-                case 6: MPI_Bcast(r->recvbuf, r->recvcount, r->recvtype, r->root, r->comm); break;
-                case 101: MPI_Isend(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, &r->p2p_req); break;
-                case 102: MPI_Irecv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
+                case 1: if(r->is_large_count) err = MPI_Neighbor_alltoallv_c(r->sendbuf, r->sendcounts_c, r->sdispls_c, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Neighbor_alltoallv(r->sendbuf, r->sendcounts_i, r->sdispls_i, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
+                case 2: err = MPI_Neighbor_allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
+                case 3: err = MPI_Allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
+                case 4: if(r->is_large_count) err = MPI_Allgatherv_c(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Allgatherv(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
+                case 5: err = MPI_Allreduce(r->sendbuf, r->recvbuf, r->sendcount, r->sendtype, r->op, r->comm); break;
+                case 6: err = MPI_Bcast(r->recvbuf, r->recvcount, r->recvtype, r->root, r->comm); break;
+                case 101: err = MPI_Isend(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, &r->p2p_req); break;
+                case 102: err = MPI_Irecv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
             }
         }
     }
-    return MPI_SUCCESS; 
+    /* The call that runs the operation can fail, for example a neighbourhood collective on
+     * a communicator without a topology. */
+    return err;
 }
-int MPI_Startall(int count, MPI_Request array_of_requests[]) { for(int i=0;i<count;i++) MPI_Start(&array_of_requests[i]); return MPI_SUCCESS; }
+int MPI_Startall(int count, MPI_Request array_of_requests[]) {
+    int first_err = MPI_SUCCESS;
+    for (int i = 0; i < count; i++) {
+        int err = MPI_Start(&array_of_requests[i]);
+        if (err != MPI_SUCCESS && first_err == MPI_SUCCESS) first_err = err;
+    }
+    return first_err;
+}
 
 int MPI_Status_get_error(const MPI_Status *status, int *error) { if(error)*error=MPI_SUCCESS; return MPI_SUCCESS; }
 int MPI_Status_get_source(const MPI_Status *status, int *source) { if(source)*source=0; return MPI_SUCCESS; }
@@ -917,7 +1401,11 @@ int MPI_Testall(int count, MPI_Request array_of_requests[], int *flag, MPI_Statu
 int MPI_Testany(int count, MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) { if(flag)*flag=0; if(indx)*indx=MPI_UNDEFINED; for(int i=0;i<count;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P){ if(p2p_queue[rid].type==2&&!p2p_queue[rid].matched&&!p2p_queue[rid].cancelled) match_p2p(rid); if(!p2p_queue[rid].active||p2p_queue[rid].type==1||p2p_queue[rid].matched||p2p_queue[rid].cancelled){ if(flag)*flag=1; if(indx)*indx=i; return MPI_Wait(&array_of_requests[i],status); } }else{ if(flag)*flag=1; if(indx)*indx=i; return MPI_Wait(&array_of_requests[i],status); } } } return MPI_SUCCESS; }
 int MPI_Testsome(int incount, MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status *array_of_statuses) { int completed=0; for(int i=0;i<incount;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P){ if(p2p_queue[rid].type==2&&!p2p_queue[rid].matched&&!p2p_queue[rid].cancelled) match_p2p(rid); if(!p2p_queue[rid].active||p2p_queue[rid].type==1||p2p_queue[rid].matched||p2p_queue[rid].cancelled){ if(array_of_indices) array_of_indices[completed]=i; MPI_Status *stat=(array_of_statuses&&array_of_statuses!=MPI_STATUSES_IGNORE)?&array_of_statuses[completed]:MPI_STATUS_IGNORE; MPI_Wait(&array_of_requests[i],stat); completed++; } }else{ if(array_of_indices) array_of_indices[completed]=i; MPI_Status *stat=(array_of_statuses&&array_of_statuses!=MPI_STATUSES_IGNORE)?&array_of_statuses[completed]:MPI_STATUS_IGNORE; MPI_Wait(&array_of_requests[i],stat); completed++; } } } if(outcount)*outcount=completed>0?completed:MPI_UNDEFINED; return MPI_SUCCESS; }
 
-int MPI_Topo_test(MPI_Comm comm, int *status) { if(status)*status=MPI_UNDEFINED; return MPI_SUCCESS; }
+int MPI_Topo_test(MPI_Comm comm, int *status) {
+    const struct comm_topo *t = comm_topology(comm);
+    if (status) *status = t ? t->kind : MPI_UNDEFINED;
+    return MPI_SUCCESS;
+}
 
 int MPI_Type_commit(MPI_Datatype *datatype) { return MPI_SUCCESS; }
 int MPI_Type_contiguous(int count, MPI_Datatype oldtype, MPI_Datatype *newtype) { return MPI_Type_contiguous_c(count, oldtype, newtype); }
