@@ -65,3 +65,9 @@ add_test(NAME CollectiveRoot COMMAND test_collective_root)
 # collectives on them. Portable: the test needs one process and sets MPI_ERRORS_RETURN.
 mpi_stubs_add_test_executable(test_topology test_topology.c)
 add_test(NAME Topology COMMAND test_topology)
+
+# MPI_Comm_spawn and MPI_Comm_spawn_multiple fail with MPI_ERR_SPAWN.
+# Stub-specific: another MPI may start the processes.
+mpi_stubs_add_test_executable(test_spawn test_spawn.c)
+add_test(NAME Spawn COMMAND test_spawn)
+set_tests_properties(Spawn PROPERTIES LABELS "stub")
