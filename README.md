@@ -100,6 +100,8 @@ The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linu
 
 * **Persistent Requests**: Supported (MPI-4.0+ compliant).
 
+* **Virtual Topologies**: Cartesian, graph, and distributed-graph communicators store their topology, and neighbourhood collectives fill the receive blocks in the order MPI-5.0 §9.6.2 defines. `MPI_Dims_create` searches the divisors of the node count for the most balanced dimensions, as the standard asks. The simpler rule of giving each prime factor to the smallest dimension misses that split for some counts: for 180 nodes it gives 18 × 10 instead of 15 × 12. Träff and Lübbe found such violations in common MPI libraries and describe a divisor search of this kind: J. L. Träff and F. D. Lübbe, ["Specification guideline violations by MPI_Dims_create"](https://doi.org/10.1145/2802658.2802677), Proc. 22nd European MPI Users' Group Meeting (EuroMPI '15), ACM, 2015.
+
 * **File I/O**: `MPI_File_*` operations are mapped directly to standard POSIX/C file operations (`open`, `read`, `write`, `pread`, `pwrite`).
 
 * **Info Objects and Names**: Info objects store every (key, value) pair they are given, as MPI-5.0 Chapter 10 requires. Because the stub acts on no hint, each `*_get_info` function returns a new, empty info object. `MPI_INFO_ENV` holds `command`, `argv` and `maxprocs`, and `MPI_Abi_get_info` reports the sizes of `MPI_Aint`, `MPI_Count` and `MPI_Offset`. Communicators, datatypes and windows keep the names set on them; predefined objects are named after their handles.

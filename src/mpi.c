@@ -1182,7 +1182,15 @@ int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void
  * each at most f[k-1], in non-increasing order. "Most balanced" means the smallest
  * difference between the largest and the smallest factor; among equally balanced splits,
  * the one with the smallest largest factor wins, because the search tries it first.
- * divs holds the divisors of the original number in increasing order. */
+ * divs holds the divisors of the original number in increasing order.
+ *
+ * A search over divisors is needed because the simpler rule of giving each prime factor to
+ * the smallest dimension can miss the most balanced split, which the MPI standard asks
+ * for: it gives 18 x 10 for 180 nodes instead of 15 x 12. Traff and Lubbe show such
+ * violations in common MPI libraries and describe a divisor search like this one:
+ * J. L. Traff and F. D. Lubbe, "Specification guideline violations by MPI_Dims_create",
+ * Proc. 22nd European MPI Users' Group Meeting (EuroMPI '15), ACM, 2015,
+ * doi:10.1145/2802658.2802677. */
 static void dims_search(const int *divs, int ndivs, int rest, int k, int m, int *f, int *best, int *best_spread) {
     if (k == m - 1) {
         if (k > 0 && rest > f[k - 1]) return;
