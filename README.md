@@ -100,6 +100,8 @@ The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linu
 
 * **Persistent Requests**: Supported (MPI-4.0+ compliant).
 
+* **Virtual Topologies**: Cartesian, graph, and distributed-graph communicators store their topology, and neighbourhood collectives fill the receive blocks in the order MPI-5.0 §9.6.2 defines. `MPI_Dims_create` searches the divisors of the node count for the most balanced dimensions, as the standard asks. The simpler rule of giving each prime factor to the smallest dimension misses that split for some counts: for 180 nodes it gives 18 × 10 instead of 15 × 12. Träff and Lübbe found such violations in common MPI libraries and describe a divisor search of this kind: J. L. Träff and F. D. Lübbe, ["Specification guideline violations by MPI_Dims_create"](https://doi.org/10.1145/2802658.2802677), Proc. 22nd European MPI Users' Group Meeting (EuroMPI '15), ACM, 2015.
+
 * **File I/O**: `MPI_File_*` operations are mapped directly to standard POSIX/C file operations (`open`, `read`, `write`, `pread`, `pwrite`).
 
 ## 📜 License
