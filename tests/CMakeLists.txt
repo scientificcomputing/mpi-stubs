@@ -66,6 +66,17 @@ add_test(NAME CollectiveRoot COMMAND test_collective_root)
 mpi_stubs_add_test_executable(test_topology test_topology.c)
 add_test(NAME Topology COMMAND test_topology)
 
+# Info objects, object names, the *_get_info functions, MPI_Session_get_pset_info and the
+# guided communicator splits. Portable: the test needs one process and sets MPI_ERRORS_RETURN.
+mpi_stubs_add_test_executable(test_info_names test_info_names.c)
+add_test(NAME InfoNames COMMAND test_info_names)
+
+# Attribute caching on communicators, datatypes and windows: keyvals, the copy and delete
+# callbacks, and the deletion of MPI_COMM_SELF attributes by MPI_Finalize. Portable: the
+# test needs one process and sets MPI_ERRORS_RETURN.
+mpi_stubs_add_test_executable(test_attributes test_attributes.c)
+add_test(NAME Attributes COMMAND test_attributes)
+
 # MPI_Comm_spawn and MPI_Comm_spawn_multiple fail with MPI_ERR_SPAWN.
 # Stub-specific: another MPI may start the processes.
 mpi_stubs_add_test_executable(test_spawn test_spawn.c)

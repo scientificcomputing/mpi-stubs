@@ -104,6 +104,10 @@ The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linu
 
 * **File I/O**: `MPI_File_*` operations are mapped directly to standard POSIX/C file operations (`open`, `read`, `write`, `pread`, `pwrite`).
 
+* **Info Objects and Names**: Info objects store every (key, value) pair they are given, as MPI-5.0 Chapter 10 requires. Because the stub acts on no hint, each `*_get_info` function returns a new, empty info object. `MPI_INFO_ENV` holds `command`, `argv` and `maxprocs`, and `MPI_Abi_get_info` reports the sizes of `MPI_Aint`, `MPI_Count` and `MPI_Offset`. Communicators, datatypes and windows keep the names set on them; predefined objects are named after their handles.
+
+* **Attribute Caching**: Communicators, datatypes and windows cache attributes, as MPI-5.0 Section 7.7 specifies. `MPI_Comm_dup` and `MPI_Type_dup` copy an attribute only when its copy callback asks for it. The delete callback runs when an attribute is replaced or deleted, or when its object is freed. `MPI_Finalize` first deletes the attributes of `MPI_COMM_SELF`, the most recently set first. An error from a callback is returned by the call that ran it.
+
 ## 📜 License
 
 This project is licensed under the MIT License - see the [LICENSE](https://www.google.com/search?q=LICENSE) file for details.
