@@ -641,20 +641,30 @@ int MPI_Comm_set_name(MPI_Comm comm, const char *comm_name) { return MPI_SUCCESS
 int MPI_Comm_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI_SUCCESS; }
 /* The stub has one process and no process manager, so it cannot start processes. Spawning
  * fails with MPI_ERR_SPAWN, as in an MPI run without a process manager, and every entry of
- * array_of_errcodes reports the failure. Before, the stub returned MPI_SUCCESS and a
- * communicator with no processes behind it, and callers such as mpi4py.futures waited
- * forever for workers that never started. */
+ * array_of_errcodes reports the failure. Invalid arguments still give their own error class.
+ *
+ * The error does not stop every caller from waiting: mpi4py.futures (as of mpi4py 4.1)
+ * waits forever for its workers when the spawn fails. The mpi4py CI job therefore sets
+ * MPI4PY_TEST_SPAWN=0, which skips the tests that spawn. */
 static int spawn_fails(int nprocs, MPI_Comm *intercomm, int array_of_errcodes[]) {
     if (intercomm) *intercomm = MPI_COMM_NULL;
     if (array_of_errcodes != MPI_ERRCODES_IGNORE)
         for (int i = 0; i < nprocs; i++) array_of_errcodes[i] = MPI_ERR_SPAWN;
     return MPI_ERR_SPAWN;
 }
-int MPI_Comm_spawn(const char *command, char *argv[], int maxprocs, MPI_Info info, int root, MPI_Comm comm, MPI_Comm *intercomm, int array_of_errcodes[]) { CHECK_ROOT(root); return spawn_fails(maxprocs, intercomm, array_of_errcodes); }
+int MPI_Comm_spawn(const char *command, char *argv[], int maxprocs, MPI_Info info, int root, MPI_Comm comm, MPI_Comm *intercomm, int array_of_errcodes[]) {
+    CHECK_ROOT(root);
+    if (maxprocs < 0) return MPI_ERR_ARG;
+    return spawn_fails(maxprocs, intercomm, array_of_errcodes);
+}
 int MPI_Comm_spawn_multiple(int count, char *array_of_commands[], char **array_of_argv[], const int array_of_maxprocs[], const MPI_Info array_of_info[], int root, MPI_Comm comm, MPI_Comm *intercomm, int array_of_errcodes[]) {
     CHECK_ROOT(root);
+    if (count < 0 || (count > 0 && !array_of_maxprocs)) return MPI_ERR_ARG;
     int nprocs = 0;
-    for (int i = 0; i < count; i++) nprocs += array_of_maxprocs[i] > 0 ? array_of_maxprocs[i] : 0;
+    for (int i = 0; i < count; i++) {
+        if (array_of_maxprocs[i] < 0) return MPI_ERR_ARG;
+        nprocs += array_of_maxprocs[i];
+    }
     return spawn_fails(nprocs, intercomm, array_of_errcodes);
 }
 int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *newcomm) { if(newcomm)*newcomm=(color==MPI_UNDEFINED)?MPI_COMM_NULL:(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }

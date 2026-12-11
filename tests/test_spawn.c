@@ -35,10 +35,13 @@ static void test_spawn(void)
   CHECK(error_class(err) == MPI_ERR_SPAWN);
   CHECK(inter == MPI_COMM_NULL);
 
-  /* An invalid root is still MPI_ERR_ROOT. */
-  CHECK(MPI_Comm_spawn(command, MPI_ARGV_NULL, 1, MPI_INFO_NULL, 1, MPI_COMM_SELF, &inter,
-                       MPI_ERRCODES_IGNORE)
+  /* Invalid arguments give their own error class, not MPI_ERR_SPAWN. */
+  CHECK(error_class(MPI_Comm_spawn(command, MPI_ARGV_NULL, 1, MPI_INFO_NULL, 1, MPI_COMM_SELF,
+                                   &inter, MPI_ERRCODES_IGNORE))
         == MPI_ERR_ROOT);
+  CHECK(error_class(MPI_Comm_spawn(command, MPI_ARGV_NULL, -1, MPI_INFO_NULL, 0, MPI_COMM_SELF,
+                                   &inter, MPI_ERRCODES_IGNORE))
+        == MPI_ERR_ARG);
 }
 
 static void test_spawn_multiple(void)
@@ -55,6 +58,18 @@ static void test_spawn_multiple(void)
   CHECK(inter == MPI_COMM_NULL);
   for (int i = 0; i < 3; i++)
     CHECK(errcodes[i] == MPI_ERR_SPAWN);
+
+  /* Invalid arguments: a negative count, a missing maxprocs array, a negative maxprocs. */
+  CHECK(error_class(MPI_Comm_spawn_multiple(-1, commands, MPI_ARGVS_NULL, maxprocs, infos, 0,
+                                            MPI_COMM_SELF, &inter, MPI_ERRCODES_IGNORE))
+        == MPI_ERR_ARG);
+  CHECK(error_class(MPI_Comm_spawn_multiple(2, commands, MPI_ARGVS_NULL, NULL, infos, 0,
+                                            MPI_COMM_SELF, &inter, MPI_ERRCODES_IGNORE))
+        == MPI_ERR_ARG);
+  const int negative[2] = {1, -1};
+  CHECK(error_class(MPI_Comm_spawn_multiple(2, commands, MPI_ARGVS_NULL, negative, infos, 0,
+                                            MPI_COMM_SELF, &inter, MPI_ERRCODES_IGNORE))
+        == MPI_ERR_ARG);
 }
 
 int main(int argc, char** argv)
