@@ -1,4 +1,5 @@
 #include "mpi.h"
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -692,24 +693,10 @@ static int is_in_place(const void *buf) { return (buf == MPI_IN_PLACE || buf == 
 #define ACTUAL_BUF_PTR(buf, dtype) ((buf == MPI_BOTTOM) ? (void*)(intptr_t)get_type_lb(dtype) : (void*)((char*)(buf) + get_type_lb(dtype)))
 #define ACTUAL_CONST_BUF_PTR(buf, dtype) ((buf == MPI_BOTTOM) ? (const void*)(intptr_t)get_type_lb(dtype) : (const void*)((const char*)(buf) + get_type_lb(dtype)))
 
-/* --- P2P Message Queue --- */
-#define MAX_P2P 65536
-static struct {
-    void *buf; int count; MPI_Datatype datatype; int tag; MPI_Comm comm; int rank; int type; 
-    int active; int matched; int waited; int cancelled; int actual_received_bytes; int actual_tag; int actual_source;
-} p2p_queue[MAX_P2P];
-static int next_p2p_id = HANDLE_OFFSET;
-
-static int allocate_p2p_id() {
-    for (int i = 0; i < MAX_P2P; i++) {
-        int id = next_p2p_id++;
-        if (next_p2p_id >= MAX_P2P) next_p2p_id = HANDLE_OFFSET;
-        if (!p2p_queue[id].active) return id;
-    }
-    return HANDLE_OFFSET;
-}
-
 #define DUMMY_REQUEST_ID 999999
+/* The request of a persistent operation that the stub does not run yet. It stays valid
+ * after it completes, until MPI_Request_free. */
+#define DUMMY_PERSISTENT_ID 999998
 #define MAX_PERSIST_REQ 2048
 #define PERSIST_ID_OFFSET 100000 
 
@@ -734,6 +721,7 @@ typedef struct {
     const int *sendcounts_i; const int *sdispls_i; const int *recvcounts_i; const int *rdispls_i;
     const MPI_Count *sendcounts_c; const MPI_Aint *sdispls_c; const MPI_Count *recvcounts_c; const MPI_Aint *rdispls_c;  
     MPI_Request p2p_req;
+    int synchronous; /* a persistent synchronous send */
     struct nbr_side nbr_send, nbr_recv; /* coll_type 7: a neighbourhood collective */
 } PersistReq;
 static PersistReq persist_queue[MAX_PERSIST_REQ];
@@ -750,33 +738,9 @@ static int create_persist_req(void) {
     PersistReq *r = (rid_var > 0) ? &persist_queue[rid_var] : NULL; \
     if (r) r->active = 1;
 
-static void match_p2p(int rid) {
-    if (!p2p_queue[rid].active || p2p_queue[rid].matched || p2p_queue[rid].cancelled) return;
-    for (int i = HANDLE_OFFSET; i < MAX_P2P; i++) {
-        if (i != rid && p2p_queue[i].active && !p2p_queue[i].matched && !p2p_queue[i].cancelled && p2p_queue[i].type != p2p_queue[rid].type && p2p_queue[i].comm == p2p_queue[rid].comm) {
-            int stag = (p2p_queue[rid].type == 1) ? p2p_queue[rid].tag : p2p_queue[i].tag;
-            int rtag = (p2p_queue[rid].type == 2) ? p2p_queue[rid].tag : p2p_queue[i].tag;
-            if (rtag == MPI_ANY_TAG || stag == rtag) {
-                int s_id = (p2p_queue[rid].type == 1) ? rid : i;
-                int r_id = (p2p_queue[rid].type == 2) ? rid : i;
-                int s_size = p2p_queue[s_id].count * get_type_size(p2p_queue[s_id].datatype);
-                int r_size = p2p_queue[r_id].count * get_type_size(p2p_queue[r_id].datatype);
-                int copy_size = (s_size < r_size) ? s_size : r_size;
-                if (copy_size > 0 && p2p_queue[r_id].buf && p2p_queue[s_id].buf) safe_memcpy(p2p_queue[r_id].buf, p2p_queue[s_id].buf, copy_size);
-                p2p_queue[r_id].actual_received_bytes = copy_size; p2p_queue[r_id].actual_tag = stag; p2p_queue[r_id].actual_source = 0;
-                p2p_queue[s_id].matched = 1; p2p_queue[r_id].matched = 1;
-                if (p2p_queue[s_id].waited) p2p_queue[s_id].active = 0;
-                if (p2p_queue[r_id].waited) p2p_queue[r_id].active = 0;
-                return;
-            }
-        }
-    }
-}
-
 static void set_status_count(MPI_Status *status, MPI_Count count_in_bytes) {
     if (status && status != MPI_STATUS_IGNORE) {
         safe_memcpy(&status->MPI_internal[0], &count_in_bytes, sizeof(MPI_Count));
-        status->MPI_ERROR = MPI_SUCCESS;
     }
 }
 
@@ -788,7 +752,7 @@ _Static_assert(sizeof(MPI_Count) <= 2 * sizeof(int), "byte count must fit in MPI
 /* Set every field of a status, so that no caller reads uninitialised memory. */
 static void set_status(MPI_Status *status, int source, int tag, MPI_Count count_in_bytes, int cancelled) {
     if (status && status != MPI_STATUS_IGNORE) {
-        status->MPI_SOURCE = source; status->MPI_TAG = tag;
+        status->MPI_SOURCE = source; status->MPI_TAG = tag; status->MPI_ERROR = MPI_SUCCESS;
         set_status_count(status, count_in_bytes);
         status->MPI_internal[STATUS_CANCELLED_IDX] = cancelled;
     }
@@ -810,6 +774,314 @@ static MPI_Count get_elements_impl(const MPI_Status *status, MPI_Datatype dataty
     MPI_Count type_sz = get_type_size(datatype);
     return type_sz > 0 ? (bytes_received / type_sz) : 0;
 }
+
+/* --- Point-to-point messages --- */
+/* A send copies its data into a message at once, so the send buffer can be reused as soon
+ * as the call returns. The message goes to the first posted receive that matches it, or
+ * else to the end of the queue of unexpected messages. A receive takes the first matching
+ * message in that queue, or else waits at the end of the queue of posted receives. Both
+ * queues keep their order, so messages that match the same receive arrive in the order
+ * they were sent (MPI-5.0 Section 3.5). With one process, every match happens when a send
+ * or a receive is posted. A request that is still pending when its call returns can be
+ * completed only by a later call of the program, never by waiting, so a wait on it fails
+ * where a real MPI would block forever.
+ *
+ * The data are copied as count * size bytes from the start of the buffer, which is right
+ * for contiguous datatypes only. */
+struct p2p_msg {
+    MPI_Comm comm;
+    int tag;
+    char *data;
+    MPI_Count bytes;
+    int send_req;          /* index of the send request while it is pending or not yet finished, or -1 */
+    struct p2p_msg *next;
+};
+static struct p2p_msg *unexpected_head = NULL, *unexpected_tail = NULL;
+
+enum p2p_kind { P2P_UNUSED, P2P_SEND, P2P_RECV };
+struct p2p_req {
+    enum p2p_kind kind;
+    int complete, cancelled, freed;
+    /* The result, once complete. */
+    int source, tag, error;
+    MPI_Count bytes;
+    /* A receive. */
+    void *buf;
+    MPI_Count capacity;
+    MPI_Comm comm;
+    int want_tag;
+    /* A send whose message has not been received yet. */
+    struct p2p_msg *msg;
+};
+/* The request with index i has the handle P2P_REQ_OFFSET + i, below PERSIST_ID_OFFSET. */
+#define P2P_REQ_OFFSET HANDLE_OFFSET
+#define MAX_P2P_REQS (PERSIST_ID_OFFSET - P2P_REQ_OFFSET)
+static struct p2p_req *p2p_reqs = NULL;
+static int num_p2p_reqs = 0, p2p_reqs_cap = 0, next_p2p_req = 0;
+/* Indices of the posted receives, oldest first. */
+static int *posted_recvs = NULL;
+static int num_posted = 0, posted_cap = 0;
+/* Messages taken by MPI_Mprobe or MPI_Improbe; the handle of entry i is
+ * MESSAGE_OFFSET + i. */
+#define MESSAGE_OFFSET HANDLE_OFFSET
+static struct p2p_msg **matched_msgs = NULL;
+static int num_matched = 0, matched_cap = 0;
+
+static int p2p_req_alloc(enum p2p_kind kind) {
+    /* Reuse a free entry, searching from the one after the last allocated, so that a
+     * handle is not reused at once. */
+    int i = -1;
+    for (int k = 0; k < num_p2p_reqs && i < 0; k++) {
+        int j = (next_p2p_req + k) % num_p2p_reqs;
+        if (p2p_reqs[j].kind == P2P_UNUSED) i = j;
+    }
+    if (i < 0) {
+        if (num_p2p_reqs == MAX_P2P_REQS) return -1;
+        if (grow_array((void **)&p2p_reqs, &p2p_reqs_cap, num_p2p_reqs + 1, sizeof(*p2p_reqs)) != MPI_SUCCESS) return -1;
+        i = num_p2p_reqs++;
+    }
+    next_p2p_req = i + 1;
+    memset(&p2p_reqs[i], 0, sizeof(p2p_reqs[i]));
+    p2p_reqs[i].kind = kind;
+    return i;
+}
+
+static struct p2p_req *p2p_lookup(MPI_Request request, int *index) {
+    int i = (int)(intptr_t)request - P2P_REQ_OFFSET;
+    if (i < 0 || i >= num_p2p_reqs || p2p_reqs[i].kind == P2P_UNUSED) return NULL;
+    if (index) *index = i;
+    return &p2p_reqs[i];
+}
+
+static void p2p_release(int i) {
+    if (p2p_reqs[i].msg) p2p_reqs[i].msg->send_req = -1;
+    p2p_reqs[i].kind = P2P_UNUSED;
+}
+
+/* Copy message m into the receive with index r, complete the receive and, if it is still
+ * pending, the send of m, and free m. */
+static void p2p_deliver(struct p2p_msg *m, int r) {
+    struct p2p_req *recv = &p2p_reqs[r];
+    MPI_Count n = m->bytes < recv->capacity ? m->bytes : recv->capacity;
+    if (n > 0 && recv->buf) memcpy(recv->buf, m->data, (size_t)n);
+    recv->bytes = n;
+    recv->source = 0;
+    recv->tag = m->tag;
+    recv->error = m->bytes > recv->capacity ? MPI_ERR_TRUNCATE : MPI_SUCCESS;
+    recv->complete = 1;
+    if (m->send_req >= 0) {
+        struct p2p_req *send = &p2p_reqs[m->send_req];
+        send->complete = 1;
+        send->msg = NULL;
+        if (send->freed) p2p_release(m->send_req);
+    }
+    free(m->data);
+    free(m);
+    if (recv->freed) p2p_release(r);
+}
+
+static int p2p_matches(const struct p2p_msg *m, MPI_Comm comm, int tag) {
+    return m->comm == comm && (tag == MPI_ANY_TAG || tag == m->tag);
+}
+
+/* Remove and return the oldest unexpected message that matches, or return NULL. With
+ * take == 0, return it without removing it. */
+static struct p2p_msg *p2p_find_unexpected(MPI_Comm comm, int tag, int take) {
+    struct p2p_msg *prev = NULL;
+    for (struct p2p_msg *m = unexpected_head; m; prev = m, m = m->next) {
+        if (!p2p_matches(m, comm, tag)) continue;
+        if (take) {
+            if (prev) prev->next = m->next; else unexpected_head = m->next;
+            if (unexpected_tail == m) unexpected_tail = prev;
+            m->next = NULL;
+        }
+        return m;
+    }
+    return NULL;
+}
+
+/* The checks of the arguments that select a message (MPI-5.0 Section 3.2.3). The only
+ * rank is 0. */
+static int p2p_check(MPI_Comm comm, MPI_Count count, int rank, int tag, int is_recv) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (rank != 0 && rank != MPI_PROC_NULL && !(is_recv && rank == MPI_ANY_SOURCE)) return MPI_ERR_RANK;
+    if ((tag < 0 || tag > 32767) && !(is_recv && tag == MPI_ANY_TAG)) return MPI_ERR_TAG;
+    return MPI_SUCCESS;
+}
+
+static MPI_Request p2p_handle(int i) { return (MPI_Request)(intptr_t)(P2P_REQ_OFFSET + i); }
+
+/* Post a send and store its request in *request. A synchronous send stays pending until a
+ * receive takes its message; any other send is complete at once. */
+static int p2p_send(const void *buf, MPI_Count count, MPI_Datatype type, int dest, int tag, MPI_Comm comm, int synchronous, MPI_Request *request) {
+    int err = p2p_check(comm, count, dest, tag, 0);
+    if (err != MPI_SUCCESS) return err;
+    int s = p2p_req_alloc(P2P_SEND);
+    if (s < 0) return MPI_ERR_NO_MEM;
+    p2p_reqs[s].tag = tag;
+    *request = p2p_handle(s);
+    if (dest == MPI_PROC_NULL) { p2p_reqs[s].complete = 1; return MPI_SUCCESS; }
+    struct p2p_msg *m = (struct p2p_msg *)calloc(1, sizeof(*m));
+    MPI_Count bytes = count * get_type_size(type);
+    char *data = (char *)malloc(bytes > 0 ? (size_t)bytes : 1);
+    if (!m || !data) { free(m); free(data); p2p_release(s); *request = MPI_REQUEST_NULL; return MPI_ERR_NO_MEM; }
+    if (bytes > 0) safe_memcpy(data, ACTUAL_CONST_BUF_PTR(buf, type), (size_t)bytes);
+    m->comm = comm; m->tag = tag; m->data = data; m->bytes = bytes; m->send_req = s;
+    p2p_reqs[s].msg = m;
+    p2p_reqs[s].complete = !synchronous;
+    for (int k = 0; k < num_posted; k++) {
+        int r = posted_recvs[k];
+        if (p2p_reqs[r].comm != comm || !(p2p_reqs[r].want_tag == MPI_ANY_TAG || p2p_reqs[r].want_tag == tag)) continue;
+        memmove(&posted_recvs[k], &posted_recvs[k + 1], (size_t)(num_posted - k - 1) * sizeof(int));
+        num_posted--;
+        p2p_deliver(m, r);
+        return MPI_SUCCESS;
+    }
+    if (unexpected_tail) unexpected_tail->next = m; else unexpected_head = m;
+    unexpected_tail = m;
+    return MPI_SUCCESS;
+}
+
+/* Create a receive request into buf. It is not posted yet. */
+static int p2p_recv_alloc(void *buf, MPI_Count count, MPI_Datatype type, int tag, MPI_Comm comm, MPI_Request *request) {
+    int r = p2p_req_alloc(P2P_RECV);
+    if (r < 0) return -1;
+    struct p2p_req *recv = &p2p_reqs[r];
+    recv->buf = count > 0 ? ACTUAL_BUF_PTR(buf, type) : NULL;
+    recv->capacity = count * get_type_size(type);
+    recv->comm = comm;
+    recv->want_tag = tag;
+    *request = p2p_handle(r);
+    return r;
+}
+
+/* Complete a receive from MPI_PROC_NULL: source MPI_PROC_NULL, tag MPI_ANY_TAG and no data
+ * (MPI-5.0 Section 3.10). */
+static void p2p_complete_proc_null(int r) {
+    p2p_reqs[r].source = MPI_PROC_NULL;
+    p2p_reqs[r].tag = MPI_ANY_TAG;
+    p2p_reqs[r].complete = 1;
+}
+
+/* Post a receive and store its request in *request. */
+static int p2p_recv(void *buf, MPI_Count count, MPI_Datatype type, int source, int tag, MPI_Comm comm, MPI_Request *request) {
+    int err = p2p_check(comm, count, source, tag, 1);
+    if (err != MPI_SUCCESS) return err;
+    int r = p2p_recv_alloc(buf, count, type, tag, comm, request);
+    if (r < 0) return MPI_ERR_NO_MEM;
+    if (source == MPI_PROC_NULL) { p2p_complete_proc_null(r); return MPI_SUCCESS; }
+    struct p2p_msg *m = p2p_find_unexpected(comm, tag, 1);
+    if (m) { p2p_deliver(m, r); return MPI_SUCCESS; }
+    if (grow_array((void **)&posted_recvs, &posted_cap, num_posted + 1, sizeof(int)) != MPI_SUCCESS) {
+        p2p_release(r);
+        *request = MPI_REQUEST_NULL;
+        return MPI_ERR_NO_MEM;
+    }
+    posted_recvs[num_posted++] = r;
+    return MPI_SUCCESS;
+}
+
+/* Cancel a pending send or receive (MPI-5.0 Section 3.8.4). A receive can be cancelled
+ * while it is posted, and a send while no receive has taken its message. */
+static void p2p_cancel(int i) {
+    struct p2p_req *r = &p2p_reqs[i];
+    if (r->kind == P2P_RECV && !r->complete) {
+        for (int k = 0; k < num_posted; k++) {
+            if (posted_recvs[k] != i) continue;
+            memmove(&posted_recvs[k], &posted_recvs[k + 1], (size_t)(num_posted - k - 1) * sizeof(int));
+            num_posted--;
+            break;
+        }
+    } else if (r->kind == P2P_SEND && r->msg) {
+        struct p2p_msg *prev = NULL, *m = unexpected_head;
+        while (m && m != r->msg) { prev = m; m = m->next; }
+        if (!m) return; /* taken by MPI_Mprobe */
+        if (prev) prev->next = m->next; else unexpected_head = m->next;
+        if (unexpected_tail == m) unexpected_tail = prev;
+        free(m->data);
+        free(m);
+        r->msg = NULL;
+    } else {
+        return;
+    }
+    r->cancelled = 1;
+    r->complete = 1;
+    r->error = MPI_SUCCESS;
+    if (r->freed) p2p_release(i);
+}
+
+static void p2p_status(const struct p2p_req *r, MPI_Status *status) {
+    if (r->cancelled) set_status(status, MPI_ANY_SOURCE, MPI_ANY_TAG, 0, 1);
+    else if (r->kind == P2P_SEND) set_status(status, 0, r->tag, 0, 0);
+    else set_status(status, r->source, r->tag, r->bytes, 0);
+    if (status && status != MPI_STATUS_IGNORE) status->MPI_ERROR = r->error;
+}
+
+/* --- Requests --- */
+/* Every completion function works on these states. A null request, and a persistent
+ * request that is not started, are inactive (MPI-5.0 Section 3.7.3). */
+enum req_state { REQ_INACTIVE, REQ_PENDING, REQ_DONE };
+
+static int is_persistent(MPI_Request request) {
+    int rid = (int)(intptr_t)request;
+    return (rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ) || rid == DUMMY_PERSISTENT_ID;
+}
+
+/* The entry of a persistent request in persist_queue, or NULL. */
+static PersistReq *persist_of(MPI_Request request) {
+    int rid = (int)(intptr_t)request;
+    return rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ ? &persist_queue[rid - PERSIST_ID_OFFSET] : NULL;
+}
+
+/* The point-to-point request behind a request, or NULL. */
+static struct p2p_req *p2p_of(MPI_Request request, int *index) {
+    PersistReq *pr = persist_of(request);
+    if (pr) return pr->coll_type == 101 || pr->coll_type == 102 ? p2p_lookup(pr->p2p_req, index) : NULL;
+    return p2p_lookup(request, index);
+}
+
+static enum req_state request_state(MPI_Request request) {
+    if (request == MPI_REQUEST_NULL) return REQ_INACTIVE;
+    struct p2p_req *r = p2p_of(request, NULL);
+    if (r) return r->complete ? REQ_DONE : REQ_PENDING;
+    PersistReq *pr = persist_of(request);
+    /* A persistent send or receive without a request is not started. The other
+     * persistent operations run at MPI_Start, so they are always complete. */
+    if (pr && (pr->coll_type == 101 || pr->coll_type == 102)) return REQ_INACTIVE;
+    return REQ_DONE;
+}
+
+/* Write the status of a request that is not pending, and return the error of its
+ * operation. With finish, also release the request, and set *request to MPI_REQUEST_NULL
+ * unless it is persistent; a persistent request becomes inactive. */
+static int request_result(MPI_Request *request, MPI_Status *status, int finish) {
+    int i;
+    struct p2p_req *r = p2p_of(*request, &i);
+    int err = MPI_SUCCESS;
+    if (r) {
+        p2p_status(r, status);
+        err = r->error;
+        if (finish) p2p_release(i);
+    } else {
+        set_empty_status(status);
+    }
+    if (!finish) return err;
+    if (is_persistent(*request)) {
+        PersistReq *pr = persist_of(*request);
+        if (pr && r) pr->p2p_req = MPI_REQUEST_NULL;
+    } else {
+        *request = MPI_REQUEST_NULL;
+    }
+    return err;
+}
+
+static MPI_Status *status_at(MPI_Status *statuses, int i) {
+    return (statuses && statuses != MPI_STATUSES_IGNORE) ? &statuses[i] : MPI_STATUS_IGNORE;
+}
+
+/* The error that a wait returns for a request that only a later call could complete. */
+#define ERR_DEADLOCK MPI_ERR_OTHER
 
 #define MAX_FD 65536
 #define FILE_HANDLE_OFFSET 10000
@@ -853,7 +1125,7 @@ int MPI_Alloc_mem(MPI_Aint size, MPI_Info info, void *baseptr) { if(baseptr)*(vo
 int MPI_Allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Gather(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, comm); }
 int MPI_Allgather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Gather_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, comm); }
 int MPI_Allgather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 3; r->sendbuf = sendbuf; r->sendcount = sendcount; r->sendtype = sendtype; r->recvbuf = recvbuf; r->recvcount = recvcount; r->recvtype = recvtype; r->comm = comm; } return MPI_SUCCESS; }
-int MPI_Allgather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Allgather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Allgatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm) {
     const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype);
@@ -864,43 +1136,43 @@ int MPI_Allgatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype send
     if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { MPI_Count rcount = recvcounts ? recvcounts[0] : 0; MPI_Aint rdisp = displs ? displs[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), act_sbuf, sendcount*get_type_size(sendtype)); } return MPI_SUCCESS;
 }
 int MPI_Allgatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 4; r->sendbuf = sendbuf; r->sendcount = sendcount; r->sendtype = sendtype; r->recvbuf = recvbuf; r->recvcounts_i = recvcounts; r->rdispls_i = displs; r->recvtype = recvtype; r->comm = comm; } return MPI_SUCCESS; }
-int MPI_Allgatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Allgatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_Reduce(sendbuf, recvbuf, count, datatype, op, 0, comm); }
 int MPI_Allreduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_Reduce_c(sendbuf, recvbuf, count, datatype, op, 0, comm); }
 int MPI_Allreduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; } return MPI_SUCCESS; }
-int MPI_Allreduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Allreduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Alltoall(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
 int MPI_Alltoall_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { int rcount = recvcounts ? recvcounts[0] : 0; int rdisp = rdispls ? rdispls[0] : 0; int sdisp = sdispls ? sdispls[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), (const char*)act_sbuf + sdisp*get_type_extent(sendtype), rcount*get_type_size(recvtype)); } return MPI_SUCCESS; }
 int MPI_Alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { MPI_Count rcount = recvcounts ? recvcounts[0] : 0; MPI_Aint rdisp = rdispls ? rdispls[0] : 0; MPI_Aint sdisp = sdispls ? sdispls[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), (const char*)act_sbuf + sdisp*get_type_extent(sendtype), rcount*get_type_size(recvtype)); } return MPI_SUCCESS; }
-int MPI_Alltoallv_init(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Alltoallv_init(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Alltoallw(const void *sendbuf, const int sendcounts[], const int sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const int rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtypes ? sendtypes[0] : MPI_BYTE); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtypes ? recvtypes[0] : MPI_BYTE); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { int rcount = recvcounts ? recvcounts[0] : 0; int rdisp = rdispls ? rdispls[0] : 0; int sdisp = sdispls ? sdispls[0] : 0; size_t rtype_sz = recvtypes ? get_type_size(recvtypes[0]) : 1; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp, (const char*)act_sbuf + sdisp, rcount*rtype_sz); } return MPI_SUCCESS; }
 int MPI_Alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtypes ? sendtypes[0] : MPI_BYTE); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtypes ? recvtypes[0] : MPI_BYTE); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { MPI_Count rcount = recvcounts ? recvcounts[0] : 0; MPI_Aint rdisp = rdispls ? rdispls[0] : 0; MPI_Aint sdisp = sdispls ? sdispls[0] : 0; size_t rtype_sz = recvtypes ? get_type_size(recvtypes[0]) : 1; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp, (const char*)act_sbuf + sdisp, rcount*rtype_sz); } return MPI_SUCCESS; }
-int MPI_Alltoallw_init(const void *sendbuf, const int sendcounts[], const int sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const int rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Alltoallw_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Alltoallw_init(const void *sendbuf, const int sendcounts[], const int sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const int rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Alltoallw_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Attr_delete(MPI_Comm comm, int keyval) { return MPI_Comm_delete_attr(comm, keyval); }
 int MPI_Attr_get(MPI_Comm comm, int keyval, void *attribute_val, int *flag) { return MPI_Comm_get_attr(comm, keyval, attribute_val, flag); }
 int MPI_Attr_put(MPI_Comm comm, int keyval, void *attribute_val) { return MPI_Comm_set_attr(comm, keyval, attribute_val); }
 
 int MPI_Barrier(MPI_Comm comm) { return MPI_SUCCESS; }
-int MPI_Barrier_init(MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Barrier_init(MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Bcast(void *buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_SUCCESS; }
 int MPI_Bcast_c(void *buffer, MPI_Count count, MPI_Datatype datatype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_SUCCESS; }
 int MPI_Bcast_init(void *buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 6; r->recvbuf = buffer; r->recvcount = count; r->recvtype = datatype; r->root = root; r->comm = comm; } return MPI_SUCCESS; }
-int MPI_Bcast_init_c(void *buffer, MPI_Count count, MPI_Datatype datatype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request) *request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Bcast_init_c(void *buffer, MPI_Count count, MPI_Datatype datatype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Bsend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf, count, datatype, dest, tag, comm); }
-int MPI_Bsend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf, (int)count, datatype, dest, tag, comm); }
+int MPI_Bsend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send_c(buf, count, datatype, dest, tag, comm); }
 int MPI_Bsend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf, count, datatype, dest, tag, comm, request); }
-int MPI_Bsend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf, (int)count, datatype, dest, tag, comm, request); }
+int MPI_Bsend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init_c(buf, count, datatype, dest, tag, comm, request); }
 
 int MPI_Buffer_attach(void *buffer, int size) { return MPI_SUCCESS; }
 int MPI_Buffer_attach_c(void *buffer, MPI_Count size) { return MPI_SUCCESS; }
@@ -912,10 +1184,9 @@ int MPI_Buffer_iflush(MPI_Request *request) { if(request)*request=(MPI_Request)(
  * MPI_Wait or MPI_Test call that completes the request sets the cancelled flag in the
  * status. The function leaves matched, collective and persistent requests unchanged. */
 int MPI_Cancel(MPI_Request *request) {
-    if (request && *request != MPI_REQUEST_NULL) {
-        int rid = (int)(intptr_t)*request;
-        if (rid >= HANDLE_OFFSET && rid < MAX_P2P && p2p_queue[rid].active && !p2p_queue[rid].matched) p2p_queue[rid].cancelled = 1;
-    }
+    if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    int i;
+    if (p2p_of(*request, &i)) p2p_cancel(i);
     return MPI_SUCCESS;
 }
 
@@ -1326,8 +1597,8 @@ int MPI_Error_string(int errorcode, char *string, int *resultlen) { const char *
 
 int MPI_Exscan(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_SUCCESS; }
 int MPI_Exscan_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_SUCCESS; }
-int MPI_Exscan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Exscan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Exscan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Exscan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Fetch_and_op(const void *origin_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
 
 int MPI_File_call_errhandler(MPI_File fh, int errorcode) { return MPI_SUCCESS; }
@@ -1463,13 +1734,13 @@ int MPI_Free_mem(void *base) { free(base); return MPI_SUCCESS; }
 
 int MPI_Gather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
 int MPI_Gather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_Gather_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, root, comm); }
-int MPI_Gather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Gather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Gather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Gather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Gatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_Allgatherv_c(sendbuf, sendcount, sendtype, recvbuf, recvcounts, displs, recvtype, comm); }
 int MPI_Gatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_Allgatherv(sendbuf, sendcount, sendtype, recvbuf, recvcounts, displs, recvtype, comm); }
-int MPI_Gatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Gatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Gatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Gatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Get(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Get_accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, void *result_addr, int result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
@@ -1477,8 +1748,21 @@ int MPI_Get_accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Da
 int MPI_Get_address(const void *location, MPI_Aint *address) { if(address)*address=(MPI_Aint)location; return MPI_SUCCESS; }
 int MPI_Get_c(void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
 
-int MPI_Get_count(const MPI_Status *status, MPI_Datatype datatype, int *count) { MPI_Count c; int err=MPI_Get_count_c(status,datatype,&c); if(count)*count=(int)c; return err; }
-int MPI_Get_count_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { if(count&&status&&status!=MPI_STATUS_IGNORE){ MPI_Count bytes_received=get_status_count_impl(status); MPI_Count type_sz=get_type_size(datatype); *count=type_sz>0?(bytes_received/type_sz):0; } return MPI_SUCCESS; }
+int MPI_Get_count(const MPI_Status *status, MPI_Datatype datatype, int *count) {
+    MPI_Count c = 0;
+    int err = MPI_Get_count_c(status, datatype, &c);
+    if (err == MPI_SUCCESS && count) *count = c > INT_MAX ? MPI_UNDEFINED : (int)c;
+    return err;
+}
+int MPI_Get_count_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) {
+    if (!status || status == MPI_STATUS_IGNORE || !count) return MPI_ERR_ARG;
+    MPI_Count bytes = get_status_count_impl(status);
+    MPI_Count size = get_type_size(datatype);
+    /* MPI_UNDEFINED if the data are not a whole number of elements (MPI-5.0 Section 3.2.5). */
+    if (size == 0) *count = bytes == 0 ? 0 : MPI_UNDEFINED;
+    else *count = bytes % size == 0 ? bytes / size : MPI_UNDEFINED;
+    return MPI_SUCCESS;
+}
 int MPI_Get_elements(const MPI_Status *status, MPI_Datatype datatype, int *count) { if(count&&status&&status!=MPI_STATUS_IGNORE)*count=(int)get_elements_impl(status,datatype); return MPI_SUCCESS; }
 int MPI_Get_elements_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { if(count&&status&&status!=MPI_STATUS_IGNORE)*count=get_elements_impl(status,datatype); return MPI_SUCCESS; }
 int MPI_Get_elements_x(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { if(count&&status&&status!=MPI_STATUS_IGNORE)*count=get_elements_impl(status,datatype); return MPI_SUCCESS; }
@@ -1580,9 +1864,51 @@ int MPI_Igather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtyp
 int MPI_Igatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Gatherv(sendbuf,sendcount,sendtype,recvbuf,recvcounts,displs,recvtype,root,comm); }
 int MPI_Igatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Gatherv_c(sendbuf,sendcount,sendtype,recvbuf,recvcounts,displs,recvtype,root,comm); }
 
-int MPI_Improbe(int source, int tag, MPI_Comm comm, int *flag, MPI_Message *message, MPI_Status *status) { if(flag)*flag=0; return MPI_SUCCESS; }
-int MPI_Imrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Imrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Improbe(int source, int tag, MPI_Comm comm, int *flag, MPI_Message *message, MPI_Status *status) {
+    int err = p2p_check(comm, 0, source, tag, 1);
+    if (err != MPI_SUCCESS) return err;
+    if (!flag || !message) return MPI_ERR_ARG;
+    if (source == MPI_PROC_NULL) {
+        *flag = 1;
+        *message = MPI_MESSAGE_NO_PROC;
+        set_status(status, MPI_PROC_NULL, MPI_ANY_TAG, 0, 0);
+        return MPI_SUCCESS;
+    }
+    *flag = 0;
+    *message = MPI_MESSAGE_NULL;
+    if (!p2p_find_unexpected(comm, tag, 0)) return MPI_SUCCESS;
+    int i = 0;
+    while (i < num_matched && matched_msgs[i]) i++;
+    if (i == num_matched) {
+        if (grow_array((void **)&matched_msgs, &matched_cap, num_matched + 1, sizeof(*matched_msgs)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+        num_matched++;
+    }
+    struct p2p_msg *m = p2p_find_unexpected(comm, tag, 1);
+    matched_msgs[i] = m;
+    *flag = 1;
+    *message = (MPI_Message)(intptr_t)(MESSAGE_OFFSET + i);
+    set_status(status, 0, m->tag, m->bytes, 0);
+    return MPI_SUCCESS;
+}
+int MPI_Imrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Request *request) { return MPI_Imrecv_c(buf, count, datatype, message, request); }
+int MPI_Imrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Request *request) {
+    if (!message || !request) return MPI_ERR_ARG;
+    if (count < 0) return MPI_ERR_COUNT;
+    int i = (int)(intptr_t)*message - MESSAGE_OFFSET;
+    int no_proc = *message == MPI_MESSAGE_NO_PROC;
+    if (!no_proc && (i < 0 || i >= num_matched || !matched_msgs[i])) return MPI_ERR_REQUEST;
+    int r = p2p_recv_alloc(buf, count, datatype, MPI_ANY_TAG, MPI_COMM_NULL, request);
+    if (r < 0) return MPI_ERR_NO_MEM;
+    if (no_proc) {
+        p2p_complete_proc_null(r);
+    } else {
+        struct p2p_msg *m = matched_msgs[i];
+        matched_msgs[i] = NULL;
+        p2p_deliver(m, r);
+    }
+    *message = MPI_MESSAGE_NULL;
+    return MPI_SUCCESS;
+}
 
 int MPI_Ineighbor_allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Neighbor_allgather(sendbuf,sendcount,sendtype,recvbuf,recvcount,recvtype,comm); }
 int MPI_Ineighbor_allgather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Neighbor_allgather_c(sendbuf,sendcount,sendtype,recvbuf,recvcount,recvtype,comm); }
@@ -1739,27 +2065,21 @@ int MPI_Intercomm_create(MPI_Comm local_comm, int local_leader, MPI_Comm peer_co
 int MPI_Intercomm_create_from_groups(MPI_Group local_group, int local_leader, MPI_Group remote_group, int remote_leader, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newintercomm) { if(newintercomm)*newintercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
 int MPI_Intercomm_merge(MPI_Comm intercomm, int high, MPI_Comm *newintracomm) { if(newintracomm)*newintracomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
 
-int MPI_Iprobe(int source, int tag, MPI_Comm comm, int *flag, MPI_Status *status) { 
-    if(flag) *flag=0; 
-    if (source == MPI_PROC_NULL) { if(flag) *flag = 1; if(status && status != MPI_STATUS_IGNORE) { status->MPI_SOURCE = MPI_PROC_NULL; status->MPI_TAG = MPI_ANY_TAG; set_status_count(status, 0); } return MPI_SUCCESS; }
-    for(int i=1; i<MAX_P2P; i++) {
-        if(p2p_queue[i].active && !p2p_queue[i].matched && !p2p_queue[i].cancelled && p2p_queue[i].type == 1 && p2p_queue[i].comm == comm) {
-            if(p2p_queue[i].tag == tag || tag == MPI_ANY_TAG) {
-                if(flag) *flag = 1;
-                if(status && status != MPI_STATUS_IGNORE) { status->MPI_SOURCE = p2p_queue[i].actual_source; status->MPI_TAG = p2p_queue[i].tag; set_status_count(status, p2p_queue[i].count * get_type_size(p2p_queue[i].datatype)); }
-                return MPI_SUCCESS;
-            }
-        }
-    }
-    return MPI_SUCCESS; 
+int MPI_Iprobe(int source, int tag, MPI_Comm comm, int *flag, MPI_Status *status) {
+    int err = p2p_check(comm, 0, source, tag, 1);
+    if (err != MPI_SUCCESS) return err;
+    if (!flag) return MPI_ERR_ARG;
+    if (source == MPI_PROC_NULL) { *flag = 1; set_status(status, MPI_PROC_NULL, MPI_ANY_TAG, 0, 0); return MPI_SUCCESS; }
+    const struct p2p_msg *m = p2p_find_unexpected(comm, tag, 0);
+    *flag = m != NULL;
+    if (m) set_status(status, 0, m->tag, m->bytes, 0);
+    return MPI_SUCCESS;
 }
 
-int MPI_Irecv(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) {
-    int id = allocate_p2p_id(); if(next_p2p_id >= MAX_P2P) next_p2p_id = 1;
-    p2p_queue[id].buf = ACTUAL_BUF_PTR(buf, datatype); p2p_queue[id].count = count; p2p_queue[id].datatype = datatype; p2p_queue[id].tag = tag; p2p_queue[id].comm = comm; p2p_queue[id].rank = source; p2p_queue[id].type = 2; p2p_queue[id].active = 1; p2p_queue[id].matched = 0; p2p_queue[id].waited = 0; p2p_queue[id].cancelled = 0; p2p_queue[id].actual_received_bytes = 0; p2p_queue[id].actual_tag = tag; p2p_queue[id].actual_source = source;
-    if(request) *request = (MPI_Request)(intptr_t)id; match_p2p(id); return MPI_SUCCESS;
+int MPI_Irecv(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Irecv_c(buf, count, datatype, source, tag, comm, request); }
+int MPI_Irecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) {
+    return request ? p2p_recv(buf, count, datatype, source, tag, comm, request) : MPI_ERR_ARG;
 }
-int MPI_Irecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Irecv(buf, (int)count, datatype, source, tag, comm, request); }
 
 int MPI_Ireduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Reduce(sendbuf,recvbuf,count,datatype,op,root,comm); }
 int MPI_Ireduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Reduce_c(sendbuf,recvbuf,count,datatype,op,root,comm); }
@@ -1778,25 +2098,43 @@ int MPI_Iscatter_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendty
 int MPI_Iscatterv(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Scatterv(sendbuf,sendcounts,displs,sendtype,recvbuf,recvcount,recvtype,root,comm); }
 int MPI_Iscatterv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Scatterv_c(sendbuf,sendcounts,displs,sendtype,recvbuf,recvcount,recvtype,root,comm); }
 
-int MPI_Isend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) {
-    int id = allocate_p2p_id(); if(next_p2p_id >= MAX_P2P) next_p2p_id = 1;
-    p2p_queue[id].buf = (void*)ACTUAL_CONST_BUF_PTR(buf, datatype); p2p_queue[id].count = count; p2p_queue[id].datatype = datatype; p2p_queue[id].tag = tag; p2p_queue[id].comm = comm; p2p_queue[id].rank = dest; p2p_queue[id].type = 1; p2p_queue[id].active = 1; p2p_queue[id].matched = 0; p2p_queue[id].waited = 0; p2p_queue[id].cancelled = 0; p2p_queue[id].actual_source = 0;
-    if(request) *request = (MPI_Request)(intptr_t)id; match_p2p(id); return MPI_SUCCESS;
+int MPI_Isend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Isend_c(buf, count, datatype, dest, tag, comm, request); }
+int MPI_Isend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) {
+    return request ? p2p_send(buf, count, datatype, dest, tag, comm, 0, request) : MPI_ERR_ARG;
 }
-int MPI_Isend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Isend(buf, (int)count, datatype, dest, tag, comm, request); }
-int MPI_Isendrecv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, int recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Sendrecv(sendbuf,sendcount,sendtype,dest,sendtag,recvbuf,recvcount,recvtype,source,recvtag,comm,MPI_STATUS_IGNORE); }
-int MPI_Isendrecv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Sendrecv_c(sendbuf,sendcount,sendtype,dest,sendtag,recvbuf,recvcount,recvtype,source,recvtag,comm,MPI_STATUS_IGNORE); }
-int MPI_Isendrecv_replace(void *buf, int count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Sendrecv_replace(buf,count,datatype,dest,sendtag,source,recvtag,comm,MPI_STATUS_IGNORE); }
-int MPI_Isendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Sendrecv_replace_c(buf,count,datatype,dest,sendtag,source,recvtag,comm,MPI_STATUS_IGNORE); }
-int MPI_Issend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Isend(buf,count,datatype,dest,tag,comm,request); }
-int MPI_Issend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Isend_c(buf,count,datatype,dest,tag,comm,request); }
+int MPI_Isendrecv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, int recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Isendrecv_c(sendbuf, sendcount, sendtype, dest, sendtag, recvbuf, recvcount, recvtype, source, recvtag, comm, request); }
+int MPI_Isendrecv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Request *request) {
+    if (!request) return MPI_ERR_ARG;
+    int err = p2p_check(comm, recvcount, source, recvtag, 1);
+    if (err != MPI_SUCCESS) return err;
+    /* The send copies its data first, so the receive may use the same memory. The send of
+     * a standard send is complete at once, and the request of the receive stands for both. */
+    MPI_Request sreq;
+    if ((err = MPI_Isend_c(sendbuf, sendcount, sendtype, dest, sendtag, comm, &sreq)) != MPI_SUCCESS) return err;
+    MPI_Request_free(&sreq);
+    return MPI_Irecv_c(recvbuf, recvcount, recvtype, source, recvtag, comm, request);
+}
+int MPI_Isendrecv_replace(void *buf, int count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Isendrecv_replace_c(buf, count, datatype, dest, sendtag, source, recvtag, comm, request); }
+int MPI_Isendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Request *request) { return MPI_Isendrecv_c(buf, count, datatype, dest, sendtag, buf, count, datatype, source, recvtag, comm, request); }
+int MPI_Issend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Issend_c(buf, count, datatype, dest, tag, comm, request); }
+int MPI_Issend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) {
+    return request ? p2p_send(buf, count, datatype, dest, tag, comm, 1, request) : MPI_ERR_ARG;
+}
 
 int MPI_Keyval_create(MPI_Copy_function *copy_fn, MPI_Delete_function *delete_fn, int *keyval, void *extra_state) { return MPI_Comm_create_keyval(copy_fn, delete_fn, keyval, extra_state); }
 int MPI_Keyval_free(int *keyval) { return MPI_Comm_free_keyval(keyval); }
 int MPI_Lookup_name(const char *service_name, MPI_Info info, char *port_name) { return MPI_SUCCESS; }
-int MPI_Mprobe(int source, int tag, MPI_Comm comm, MPI_Message *message, MPI_Status *status) { if(message)*message=MPI_MESSAGE_NULL; return MPI_SUCCESS; }
-int MPI_Mrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_Mrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
+int MPI_Mprobe(int source, int tag, MPI_Comm comm, MPI_Message *message, MPI_Status *status) {
+    int flag = 0;
+    int err = MPI_Improbe(source, tag, comm, &flag, message, status);
+    return err != MPI_SUCCESS ? err : flag ? MPI_SUCCESS : ERR_DEADLOCK;
+}
+int MPI_Mrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_Mrecv_c(buf, count, datatype, message, status); }
+int MPI_Mrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) {
+    MPI_Request req;
+    int err = MPI_Imrecv_c(buf, count, datatype, message, &req);
+    return err != MPI_SUCCESS ? err : MPI_Wait(&req, status);
+}
 
 
 static MPI_Count nbr_count(const struct nbr_side *s, int i) {
@@ -1960,11 +2298,15 @@ int MPI_Pcontrol(const int level, ...) { return MPI_SUCCESS; }
 int MPI_Pready(int partition, MPI_Request request) { return MPI_SUCCESS; }
 int MPI_Pready_list(int length, const int array_of_partitions[], MPI_Request request) { return MPI_SUCCESS; }
 int MPI_Pready_range(int partition_low, int partition_high, MPI_Request request) { return MPI_SUCCESS; }
-int MPI_Precv_init(void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Precv_init_c(void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Probe(int source, int tag, MPI_Comm comm, MPI_Status *status) { int f=0; MPI_Iprobe(source,tag,comm,&f,status); if(!f&&status&&status!=MPI_STATUS_IGNORE){ status->MPI_SOURCE=MPI_ANY_SOURCE; status->MPI_TAG=MPI_ANY_TAG; set_status_count(status,0); } return MPI_SUCCESS; }
-int MPI_Psend_init(const void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Psend_init_c(const void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Precv_init(void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Precv_init_c(void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Probe(int source, int tag, MPI_Comm comm, MPI_Status *status) {
+    int flag = 0;
+    int err = MPI_Iprobe(source, tag, comm, &flag, status);
+    return err != MPI_SUCCESS ? err : flag ? MPI_SUCCESS : ERR_DEADLOCK;
+}
+int MPI_Psend_init(const void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Psend_init_c(const void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Publish_name(const char *service_name, MPI_Info info, const char *port_name) { return MPI_SUCCESS; }
 int MPI_Put(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Put_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
@@ -1972,36 +2314,111 @@ int MPI_Query_thread(int *provided) { if(provided)*provided=MPI_STUB_THREAD_LEVE
 int MPI_Raccumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Raccumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
-int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Status *status) { MPI_Request req; MPI_Irecv(buf,count,datatype,source,tag,comm,&req); return MPI_Wait(&req,status); }
-int MPI_Recv_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Status *status) { MPI_Request req; MPI_Irecv_c(buf,count,datatype,source,tag,comm,&req); return MPI_Wait(&req,status); }
-int MPI_Recv_init(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r){ r->coll_type=102; r->recvbuf=buf; r->recvcount=count; r->recvtype=datatype; r->root=source; r->tag=tag; r->comm=comm; } return MPI_SUCCESS; }
-int MPI_Recv_init_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r){ r->coll_type=102; r->recvbuf=buf; r->recvcount=count; r->recvtype=datatype; r->root=source; r->tag=tag; r->comm=comm; } return MPI_SUCCESS; }
+int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Status *status) { return MPI_Recv_c(buf, count, datatype, source, tag, comm, status); }
+int MPI_Recv_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Status *status) {
+    MPI_Request req;
+    int err = MPI_Irecv_c(buf, count, datatype, source, tag, comm, &req);
+    if (err != MPI_SUCCESS) return err;
+    /* Without a message, the receive could never complete. */
+    if (request_state(req) == REQ_PENDING) { MPI_Cancel(&req); MPI_Request_free(&req); return ERR_DEADLOCK; }
+    return MPI_Wait(&req, status);
+}
+int MPI_Recv_init(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Recv_init_c(buf, count, datatype, source, tag, comm, request); }
+int MPI_Recv_init_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) {
+    int err = p2p_check(comm, count, source, tag, 1);
+    if (err != MPI_SUCCESS) return err;
+    P_REQ_ALLOC(id, request);
+    if (!r) return MPI_ERR_NO_MEM;
+    r->coll_type = 102; r->recvbuf = buf; r->recvcount = count; r->recvtype = datatype; r->root = source; r->tag = tag; r->comm = comm;
+    r->p2p_req = MPI_REQUEST_NULL;
+    return MPI_SUCCESS;
+}
 
 int MPI_Reduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); if(is_in_place(sendbuf)||sendbuf==recvbuf)return MPI_SUCCESS; const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Reduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); if(is_in_place(sendbuf)||sendbuf==recvbuf)return MPI_SUCCESS; const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Reduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; } return MPI_SUCCESS; }
-int MPI_Reduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Reduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Reduce_local(const void *inbuf, void *inoutbuf, int count, MPI_Datatype datatype, MPI_Op op) { return MPI_SUCCESS; }
 int MPI_Reduce_local_c(const void *inbuf, void *inoutbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op) { return MPI_SUCCESS; }
 int MPI_Reduce_scatter(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcounts[0]*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Reduce_scatter_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcounts[0]*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Reduce_scatter_block_c(const void *sendbuf, void *recvbuf, MPI_Count recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Reduce_scatter_block_init(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Reduce_scatter_block_init_c(const void *sendbuf, void *recvbuf, MPI_Count recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Reduce_scatter_init(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Reduce_scatter_init_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Reduce_scatter_block_init(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Reduce_scatter_block_init_c(const void *sendbuf, void *recvbuf, MPI_Count recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Reduce_scatter_init(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Reduce_scatter_init_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Register_datarep(const char *datarep, MPI_Datarep_conversion_function *read_conversion_fn, MPI_Datarep_conversion_function *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Register_datarep_c(const char *datarep, MPI_Datarep_conversion_function_c *read_conversion_fn, MPI_Datarep_conversion_function_c *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Remove_error_class(int errorclass) { return MPI_SUCCESS; }
 int MPI_Remove_error_code(int errorcode) { return MPI_SUCCESS; }
 int MPI_Remove_error_string(int errorcode) { return MPI_SUCCESS; }
-int MPI_Request_free(MPI_Request *request) { if(request&&*request!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)*request; if(rid>=PERSIST_ID_OFFSET&&rid<PERSIST_ID_OFFSET+MAX_PERSIST_REQ) persist_queue[rid-PERSIST_ID_OFFSET].active=0; else if(rid>=HANDLE_OFFSET&&rid<MAX_P2P) p2p_queue[rid].active=0; *request=MPI_REQUEST_NULL; } return MPI_SUCCESS; }
-int MPI_Request_get_status(MPI_Request request, int *flag, MPI_Status *status) { if(flag)*flag=1; return MPI_SUCCESS; }
-int MPI_Request_get_status_all(int count, const MPI_Request array_of_requests[], int *flag, MPI_Status *array_of_statuses) { if(flag)*flag=1; return MPI_SUCCESS; }
-int MPI_Request_get_status_any(int count, const MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) { if(flag)*flag=1; if(indx)*indx=0; return MPI_SUCCESS; }
-int MPI_Request_get_status_some(int incount, const MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status *array_of_statuses) { if(outcount)*outcount=0; return MPI_SUCCESS; }
+int MPI_Request_free(MPI_Request *request) {
+    if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    PersistReq *pr = persist_of(*request);
+    if (pr) {
+        if ((pr->coll_type == 101 || pr->coll_type == 102) && pr->p2p_req != MPI_REQUEST_NULL) MPI_Request_free(&pr->p2p_req);
+        pr->active = 0;
+    } else {
+        int i;
+        struct p2p_req *r = p2p_lookup(*request, &i);
+        /* A pending operation goes on, and its request is released when it completes. */
+        if (r && r->complete) p2p_release(i);
+        else if (r) r->freed = 1;
+    }
+    *request = MPI_REQUEST_NULL;
+    return MPI_SUCCESS;
+}
+int MPI_Request_get_status(MPI_Request request, int *flag, MPI_Status *status) {
+    if (!flag) return MPI_ERR_ARG;
+    enum req_state st = request_state(request);
+    *flag = st != REQ_PENDING;
+    if (st == REQ_INACTIVE) set_empty_status(status);
+    else if (st == REQ_DONE) request_result(&request, status, 0);
+    return MPI_SUCCESS;
+}
+int MPI_Request_get_status_all(int count, const MPI_Request array_of_requests[], int *flag, MPI_Status *array_of_statuses) {
+    if (!flag || count < 0) return MPI_ERR_ARG;
+    *flag = 1;
+    for (int i = 0; i < count; i++) if (request_state(array_of_requests[i]) == REQ_PENDING) *flag = 0;
+    if (*flag)
+        for (int i = 0; i < count; i++) {
+            int f;
+            MPI_Request_get_status(array_of_requests[i], &f, status_at(array_of_statuses, i));
+        }
+    return MPI_SUCCESS;
+}
+int MPI_Request_get_status_any(int count, const MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) {
+    if (!flag || !indx || count < 0) return MPI_ERR_ARG;
+    int active = 0;
+    for (int i = 0; i < count; i++) {
+        enum req_state st = request_state(array_of_requests[i]);
+        if (st == REQ_INACTIVE) continue;
+        active = 1;
+        if (st == REQ_DONE) { *indx = i; *flag = 1; return MPI_Request_get_status(array_of_requests[i], flag, status); }
+    }
+    *indx = MPI_UNDEFINED;
+    *flag = !active;
+    if (!active) set_empty_status(status);
+    return MPI_SUCCESS;
+}
+int MPI_Request_get_status_some(int incount, const MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status *array_of_statuses) {
+    if (!outcount || incount < 0) return MPI_ERR_ARG;
+    int active = 0, n = 0;
+    for (int i = 0; i < incount; i++) {
+        enum req_state st = request_state(array_of_requests[i]);
+        if (st == REQ_INACTIVE) continue;
+        active = 1;
+        if (st != REQ_DONE) continue;
+        int f;
+        array_of_indices[n] = i;
+        MPI_Request_get_status(array_of_requests[i], &f, status_at(array_of_statuses, n));
+        n++;
+    }
+    *outcount = active ? n : MPI_UNDEFINED;
+    return MPI_SUCCESS;
+}
 
 int MPI_Rget(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Rget_accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, void *result_addr, int result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
@@ -2016,26 +2433,44 @@ int MPI_Rsend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, in
 
 int MPI_Scan(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Scan_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Scan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Scan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Scan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Scan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Scatter(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
 int MPI_Scatter_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Scatter_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Scatter_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Scatter_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Scatter_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Scatterv(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,(char*)act_sbuf+displs[0]*get_type_extent(sendtype),recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
 int MPI_Scatterv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,(char*)act_sbuf+displs[0]*get_type_extent(sendtype),recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Scatterv_init(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Scatterv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Scatterv_init(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Scatterv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
-int MPI_Send(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { MPI_Request req; MPI_Isend(buf,count,datatype,dest,tag,comm,&req); return MPI_Wait(&req,MPI_STATUS_IGNORE); }
-int MPI_Send_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf,(int)count,datatype,dest,tag,comm); }
-int MPI_Send_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 101; r->sendbuf = buf; r->sendcount = count; r->sendtype = datatype; r->root = dest; r->tag = tag; r->comm = comm; } return MPI_SUCCESS; }
-int MPI_Send_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,(int)count,datatype,dest,tag,comm,request); }
-int MPI_Sendrecv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, int recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { if (source != MPI_PROC_NULL && dest != MPI_PROC_NULL) { int s_bytes=sendcount*get_type_size(sendtype); int r_bytes=recvcount*get_type_size(recvtype); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(act_rbuf!=act_sbuf&&sendbuf!=MPI_IN_PLACE) safe_memcpy(act_rbuf,act_sbuf,s_bytes<r_bytes?s_bytes:r_bytes); } if(status!=MPI_STATUS_IGNORE){ status->MPI_SOURCE=source; status->MPI_TAG=(source==MPI_PROC_NULL)?MPI_ANY_TAG:recvtag; set_status_count(status,(source==MPI_PROC_NULL)?0:(sendcount*get_type_size(sendtype))); } return MPI_SUCCESS; }
-int MPI_Sendrecv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv(sendbuf,sendcount,sendtype,dest,sendtag,recvbuf,recvcount,recvtype,source,recvtag,comm,status); }
-int MPI_Sendrecv_replace(void *buf, int count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { if(status){ status->MPI_SOURCE=source; status->MPI_TAG=recvtag; set_status_count(status,count*get_type_size(datatype)); } return MPI_SUCCESS; }
-int MPI_Sendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_replace(buf,count,datatype,dest,sendtag,source,recvtag,comm,status); }
+int MPI_Send(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send_c(buf, count, datatype, dest, tag, comm); }
+int MPI_Send_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) {
+    MPI_Request req;
+    int err = MPI_Isend_c(buf, count, datatype, dest, tag, comm, &req);
+    return err != MPI_SUCCESS ? err : MPI_Wait(&req, MPI_STATUS_IGNORE);
+}
+int MPI_Send_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init_c(buf, count, datatype, dest, tag, comm, request); }
+int MPI_Send_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) {
+    int err = p2p_check(comm, count, dest, tag, 0);
+    if (err != MPI_SUCCESS) return err;
+    P_REQ_ALLOC(id, request);
+    if (!r) return MPI_ERR_NO_MEM;
+    r->coll_type = 101; r->sendbuf = buf; r->sendcount = count; r->sendtype = datatype; r->root = dest; r->tag = tag; r->comm = comm;
+    r->synchronous = 0; r->p2p_req = MPI_REQUEST_NULL;
+    return MPI_SUCCESS;
+}
+int MPI_Sendrecv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, int recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_c(sendbuf, sendcount, sendtype, dest, sendtag, recvbuf, recvcount, recvtype, source, recvtag, comm, status); }
+int MPI_Sendrecv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Status *status) {
+    MPI_Request req;
+    int err = MPI_Isendrecv_c(sendbuf, sendcount, sendtype, dest, sendtag, recvbuf, recvcount, recvtype, source, recvtag, comm, &req);
+    if (err != MPI_SUCCESS) return err;
+    if (request_state(req) == REQ_PENDING) { MPI_Cancel(&req); MPI_Request_free(&req); return ERR_DEADLOCK; }
+    return MPI_Wait(&req, status);
+}
+int MPI_Sendrecv_replace(void *buf, int count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_replace_c(buf, count, datatype, dest, sendtag, source, recvtag, comm, status); }
+int MPI_Sendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_c(buf, count, datatype, dest, sendtag, buf, count, datatype, source, recvtag, comm, status); }
 
 int MPI_Session_attach_buffer(MPI_Session session, void *buffer, int size) { return MPI_SUCCESS; }
 int MPI_Session_attach_buffer_c(MPI_Session session, void *buffer, MPI_Count size) { return MPI_SUCCESS; }
@@ -2063,10 +2498,21 @@ int MPI_Session_iflush_buffer(MPI_Session session, MPI_Request *request) { if(re
 int MPI_Session_init(MPI_Info info, MPI_Errhandler errhandler, MPI_Session *session) { if(session)*session=(MPI_Session)(intptr_t)1; return MPI_SUCCESS; }
 int MPI_Session_set_errhandler(MPI_Session session, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
 
-int MPI_Ssend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf,count,datatype,dest,tag,comm); }
-int MPI_Ssend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf,(int)count,datatype,dest,tag,comm); }
-int MPI_Ssend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,count,datatype,dest,tag,comm,request); }
-int MPI_Ssend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,(int)count,datatype,dest,tag,comm,request); }
+int MPI_Ssend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Ssend_c(buf, count, datatype, dest, tag, comm); }
+int MPI_Ssend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) {
+    MPI_Request req;
+    int err = MPI_Issend_c(buf, count, datatype, dest, tag, comm, &req);
+    if (err != MPI_SUCCESS) return err;
+    /* Without a posted receive, the send could never complete. */
+    if (request_state(req) == REQ_PENDING) { MPI_Cancel(&req); MPI_Request_free(&req); return ERR_DEADLOCK; }
+    return MPI_Wait(&req, MPI_STATUS_IGNORE);
+}
+int MPI_Ssend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Ssend_init_c(buf, count, datatype, dest, tag, comm, request); }
+int MPI_Ssend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) {
+    int err = MPI_Send_init_c(buf, count, datatype, dest, tag, comm, request);
+    if (err == MPI_SUCCESS) persist_queue[(int)(intptr_t)*request - PERSIST_ID_OFFSET].synchronous = 1;
+    return err;
+}
 
 int MPI_Start(MPI_Request *request) {
     int err = MPI_SUCCESS;
@@ -2074,15 +2520,17 @@ int MPI_Start(MPI_Request *request) {
         int rid = (int)(intptr_t)*request;
         if(rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ) {
             PersistReq *r = &persist_queue[rid - PERSIST_ID_OFFSET];
-            if(!r->active) return MPI_SUCCESS;
+            if(!r->active) return MPI_ERR_REQUEST;
+            /* A persistent send or receive must not be started again while it is active. */
+            if((r->coll_type == 101 || r->coll_type == 102) && r->p2p_req != MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
             switch(r->coll_type) {
                 case 7: err = neighbor_exchange(r->comm, &r->nbr_send, &r->nbr_recv); break;
                 case 3: err = MPI_Allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
                 case 4: if(r->is_large_count) err = MPI_Allgatherv_c(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Allgatherv(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
                 case 5: err = MPI_Allreduce(r->sendbuf, r->recvbuf, r->sendcount, r->sendtype, r->op, r->comm); break;
                 case 6: err = MPI_Bcast(r->recvbuf, r->recvcount, r->recvtype, r->root, r->comm); break;
-                case 101: err = MPI_Isend(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, &r->p2p_req); break;
-                case 102: err = MPI_Irecv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
+                case 101: err = p2p_send(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, r->synchronous, &r->p2p_req); break;
+                case 102: err = p2p_recv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
             }
         }
     }
@@ -2099,9 +2547,9 @@ int MPI_Startall(int count, MPI_Request array_of_requests[]) {
     return first_err;
 }
 
-int MPI_Status_get_error(const MPI_Status *status, int *error) { if(error)*error=MPI_SUCCESS; return MPI_SUCCESS; }
-int MPI_Status_get_source(const MPI_Status *status, int *source) { if(source)*source=0; return MPI_SUCCESS; }
-int MPI_Status_get_tag(const MPI_Status *status, int *tag) { if(tag)*tag=0; return MPI_SUCCESS; }
+int MPI_Status_get_error(const MPI_Status *status, int *error) { if (!status || !error) return MPI_ERR_ARG; *error = status->MPI_ERROR; return MPI_SUCCESS; }
+int MPI_Status_get_source(const MPI_Status *status, int *source) { if (!status || !source) return MPI_ERR_ARG; *source = status->MPI_SOURCE; return MPI_SUCCESS; }
+int MPI_Status_get_tag(const MPI_Status *status, int *tag) { if (!status || !tag) return MPI_ERR_ARG; *tag = status->MPI_TAG; return MPI_SUCCESS; }
 int MPI_Status_set_cancelled(MPI_Status *status, int flag) { if(status)status->MPI_internal[STATUS_CANCELLED_IDX]=flag; return MPI_SUCCESS; }
 int MPI_Status_set_elements(MPI_Status *status, MPI_Datatype datatype, int count) { set_status_count(status, count*get_type_size(datatype)); return MPI_SUCCESS; }
 int MPI_Status_set_elements_c(MPI_Status *status, MPI_Datatype datatype, MPI_Count count) { set_status_count(status, count*get_type_size(datatype)); return MPI_SUCCESS; }
@@ -2110,15 +2558,49 @@ int MPI_Status_set_error(MPI_Status *status, int error) { if(status)status->MPI_
 int MPI_Status_set_source(MPI_Status *status, int source) { if(status)status->MPI_SOURCE=source; return MPI_SUCCESS; }
 int MPI_Status_set_tag(MPI_Status *status, int tag) { if(status)status->MPI_TAG=tag; return MPI_SUCCESS; }
 
-int MPI_Test(MPI_Request *request, int *flag, MPI_Status *status) { 
-    if(!request||*request==MPI_REQUEST_NULL){ if(flag)*flag=1; set_empty_status(status); return MPI_SUCCESS; }
-    int rid=(int)(intptr_t)*request; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P&&p2p_queue[rid].active){ if(p2p_queue[rid].type==2&&!p2p_queue[rid].matched&&!p2p_queue[rid].cancelled){ match_p2p(rid); if(!p2p_queue[rid].matched){ if(flag)*flag=0; return MPI_SUCCESS; } } if(flag)*flag=1; return MPI_Wait(request,status); }
-    if(flag)*flag=1; return MPI_Wait(request,status);
+int MPI_Test(MPI_Request *request, int *flag, MPI_Status *status) {
+    if (!request || !flag) return MPI_ERR_ARG;
+    *flag = request_state(*request) != REQ_PENDING;
+    return *flag ? MPI_Wait(request, status) : MPI_SUCCESS;
 }
 int MPI_Test_cancelled(const MPI_Status *status, int *flag) { if(flag)*flag=status?status->MPI_internal[STATUS_CANCELLED_IDX]:0; return MPI_SUCCESS; }
-int MPI_Testall(int count, MPI_Request array_of_requests[], int *flag, MPI_Status *array_of_statuses) { int all_done=1; for(int i=0;i<count;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P&&p2p_queue[rid].active){ if(p2p_queue[rid].type==2&&!p2p_queue[rid].matched&&!p2p_queue[rid].cancelled){ match_p2p(rid); if(!p2p_queue[rid].matched){ all_done=0; break; } } } } } if(flag)*flag=all_done; if(all_done) MPI_Waitall(count,array_of_requests,array_of_statuses); return MPI_SUCCESS; }
-int MPI_Testany(int count, MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) { if(flag)*flag=0; if(indx)*indx=MPI_UNDEFINED; for(int i=0;i<count;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P){ if(p2p_queue[rid].type==2&&!p2p_queue[rid].matched&&!p2p_queue[rid].cancelled) match_p2p(rid); if(!p2p_queue[rid].active||p2p_queue[rid].type==1||p2p_queue[rid].matched||p2p_queue[rid].cancelled){ if(flag)*flag=1; if(indx)*indx=i; return MPI_Wait(&array_of_requests[i],status); } }else{ if(flag)*flag=1; if(indx)*indx=i; return MPI_Wait(&array_of_requests[i],status); } } } return MPI_SUCCESS; }
-int MPI_Testsome(int incount, MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status *array_of_statuses) { int completed=0; for(int i=0;i<incount;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P){ if(p2p_queue[rid].type==2&&!p2p_queue[rid].matched&&!p2p_queue[rid].cancelled) match_p2p(rid); if(!p2p_queue[rid].active||p2p_queue[rid].type==1||p2p_queue[rid].matched||p2p_queue[rid].cancelled){ if(array_of_indices) array_of_indices[completed]=i; MPI_Status *stat=(array_of_statuses&&array_of_statuses!=MPI_STATUSES_IGNORE)?&array_of_statuses[completed]:MPI_STATUS_IGNORE; MPI_Wait(&array_of_requests[i],stat); completed++; } }else{ if(array_of_indices) array_of_indices[completed]=i; MPI_Status *stat=(array_of_statuses&&array_of_statuses!=MPI_STATUSES_IGNORE)?&array_of_statuses[completed]:MPI_STATUS_IGNORE; MPI_Wait(&array_of_requests[i],stat); completed++; } } } if(outcount)*outcount=completed>0?completed:MPI_UNDEFINED; return MPI_SUCCESS; }
+int MPI_Testall(int count, MPI_Request array_of_requests[], int *flag, MPI_Status array_of_statuses[]) {
+    if (!flag || count < 0) return MPI_ERR_ARG;
+    *flag = 1;
+    for (int i = 0; i < count; i++) if (request_state(array_of_requests[i]) == REQ_PENDING) *flag = 0;
+    return *flag ? MPI_Waitall(count, array_of_requests, array_of_statuses) : MPI_SUCCESS;
+}
+int MPI_Testany(int count, MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) {
+    if (!indx || !flag || count < 0) return MPI_ERR_ARG;
+    int active = 0;
+    for (int i = 0; i < count; i++) {
+        enum req_state st = request_state(array_of_requests[i]);
+        if (st == REQ_INACTIVE) continue;
+        active = 1;
+        if (st == REQ_DONE) { *indx = i; *flag = 1; return MPI_Wait(&array_of_requests[i], status); }
+    }
+    *indx = MPI_UNDEFINED;
+    *flag = !active;
+    if (!active) set_empty_status(status);
+    return MPI_SUCCESS;
+}
+int MPI_Testsome(int incount, MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status array_of_statuses[]) {
+    if (!outcount || incount < 0) return MPI_ERR_ARG;
+    int active = 0, n = 0, failed = 0;
+    for (int i = 0; i < incount; i++) {
+        enum req_state st = request_state(array_of_requests[i]);
+        if (st == REQ_INACTIVE) continue;
+        active = 1;
+        if (st != REQ_DONE) continue;
+        MPI_Status *s = status_at(array_of_statuses, n);
+        array_of_indices[n++] = i;
+        int err = MPI_Wait(&array_of_requests[i], s);
+        if (err != MPI_SUCCESS) failed = 1;
+        if (s != MPI_STATUS_IGNORE) s->MPI_ERROR = err;
+    }
+    *outcount = active ? n : MPI_UNDEFINED;
+    return failed ? MPI_ERR_IN_STATUS : MPI_SUCCESS;
+}
 
 int MPI_Topo_test(MPI_Comm comm, int *status) {
     const struct comm_topo *t = comm_topology(comm);
@@ -2228,35 +2710,37 @@ int MPI_Unpack_external(const char datarep[], const void *inbuf, MPI_Aint insize
 int MPI_Unpack_external_c(const char datarep[], const void *inbuf, MPI_Count insize, MPI_Count *position, void *outbuf, MPI_Count outcount, MPI_Datatype datatype) { return MPI_SUCCESS; }
 int MPI_Unpublish_name(const char *service_name, MPI_Info info, const char *port_name) { return MPI_SUCCESS; }
 
-int MPI_Wait(MPI_Request *request, MPI_Status *status) { 
-    if(!request || *request == MPI_REQUEST_NULL) { set_empty_status(status); return MPI_SUCCESS; }
-    int rid = (int)(intptr_t)*request;
-    if (rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ) {
-        PersistReq *r = &persist_queue[rid - PERSIST_ID_OFFSET];
-        if (r->coll_type == 101 || r->coll_type == 102) MPI_Wait(&r->p2p_req, status);
-        else set_empty_status(status);
-        return MPI_SUCCESS;
+int MPI_Wait(MPI_Request *request, MPI_Status *status) {
+    if (!request) return MPI_ERR_ARG;
+    switch (request_state(*request)) {
+    case REQ_INACTIVE: set_empty_status(status); return MPI_SUCCESS;
+    case REQ_PENDING: return ERR_DEADLOCK;
+    default: return request_result(request, status, 1);
     }
-    if(rid >= HANDLE_OFFSET && rid < MAX_P2P && p2p_queue[rid].active) {
-        p2p_queue[rid].waited = 1;
-        if (p2p_queue[rid].cancelled) {
-            set_status(status, MPI_ANY_SOURCE, MPI_ANY_TAG, 0, 1);
-            p2p_queue[rid].active = 0;
-        } else {
-            if (p2p_queue[rid].type == 2 && !p2p_queue[rid].matched) match_p2p(rid);
-            if (p2p_queue[rid].type == 2) set_status(status, p2p_queue[rid].actual_source, p2p_queue[rid].actual_tag, p2p_queue[rid].actual_received_bytes, 0);
-            else set_status(status, 0, p2p_queue[rid].tag, 0, 0);
-            if (p2p_queue[rid].type == 2 || (p2p_queue[rid].type == 1 && p2p_queue[rid].matched)) p2p_queue[rid].active = 0;
-        }
-    } else {
-        set_empty_status(status);
-    }
-    *request = MPI_REQUEST_NULL; 
-    return MPI_SUCCESS; 
 }
-int MPI_Waitall(int count, MPI_Request array_of_requests[], MPI_Status array_of_statuses[]) { for(int i=0; i<count; i++){ MPI_Status *stat = (array_of_statuses && array_of_statuses != MPI_STATUSES_IGNORE) ? &array_of_statuses[i] : MPI_STATUS_IGNORE; if(array_of_requests) MPI_Wait(&array_of_requests[i], stat); } return MPI_SUCCESS; }
-int MPI_Waitany(int count, MPI_Request array_of_requests[], int *index, MPI_Status *status) { if(index)*index=MPI_UNDEFINED; for(int i=0;i<count;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P&&(!p2p_queue[rid].active||p2p_queue[rid].type==1||p2p_queue[rid].matched||p2p_queue[rid].cancelled)){ if(index)*index=i; return MPI_Wait(&array_of_requests[i],status); } } } for(int i=0;i<count;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ if(index)*index=i; return MPI_Wait(&array_of_requests[i],status); } } return MPI_SUCCESS; }
-int MPI_Waitsome(int incount, MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status array_of_statuses[]) { int completed=0; for(int i=0;i<incount;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ int rid=(int)(intptr_t)array_of_requests[i]; if(rid>=HANDLE_OFFSET&&rid<MAX_P2P&&(!p2p_queue[rid].active||p2p_queue[rid].type==1||p2p_queue[rid].matched||p2p_queue[rid].cancelled)){ if(array_of_indices)array_of_indices[completed]=i; MPI_Status *stat=(array_of_statuses&&array_of_statuses!=MPI_STATUSES_IGNORE)?&array_of_statuses[completed]:MPI_STATUS_IGNORE; MPI_Wait(&array_of_requests[i],stat); completed++; } } } if(completed>0){ if(outcount)*outcount=completed; return MPI_SUCCESS; } for(int i=0;i<incount;i++){ if(array_of_requests&&array_of_requests[i]!=MPI_REQUEST_NULL){ if(array_of_indices)array_of_indices[0]=i; MPI_Status *stat=(array_of_statuses&&array_of_statuses!=MPI_STATUSES_IGNORE)?&array_of_statuses[0]:MPI_STATUS_IGNORE; MPI_Wait(&array_of_requests[i],stat); if(outcount)*outcount=1; return MPI_SUCCESS; } } if(outcount)*outcount=MPI_UNDEFINED; return MPI_SUCCESS; }
+int MPI_Waitall(int count, MPI_Request array_of_requests[], MPI_Status array_of_statuses[]) {
+    if (count < 0) return MPI_ERR_ARG;
+    for (int i = 0; i < count; i++) if (request_state(array_of_requests[i]) == REQ_PENDING) return ERR_DEADLOCK;
+    /* An error of one operation is reported in its status (MPI-5.0 Section 3.7.5). */
+    int failed = 0;
+    for (int i = 0; i < count; i++) {
+        MPI_Status *st = status_at(array_of_statuses, i);
+        int err = MPI_Wait(&array_of_requests[i], st);
+        if (err != MPI_SUCCESS) failed = 1;
+        if (st != MPI_STATUS_IGNORE) st->MPI_ERROR = err;
+    }
+    return failed ? MPI_ERR_IN_STATUS : MPI_SUCCESS;
+}
+int MPI_Waitany(int count, MPI_Request array_of_requests[], int *indx, MPI_Status *status) {
+    int flag = 0;
+    int err = MPI_Testany(count, array_of_requests, indx, &flag, status);
+    return err != MPI_SUCCESS ? err : flag ? MPI_SUCCESS : ERR_DEADLOCK;
+}
+int MPI_Waitsome(int incount, MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status array_of_statuses[]) {
+    int err = MPI_Testsome(incount, array_of_requests, outcount, array_of_indices, array_of_statuses);
+    if (err == MPI_SUCCESS && outcount && *outcount == 0) return ERR_DEADLOCK;
+    return err;
+}
 
 /* MPI Tools Interface (MPI_T_) */
 int MPI_T_category_changed(int *update_number) { if(update_number)*update_number=0; return MPI_SUCCESS; }
