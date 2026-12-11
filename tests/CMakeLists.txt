@@ -59,3 +59,8 @@ set_tests_properties(NeighborAndCancel PROPERTIES LABELS "stub")
 # Portable: the test needs one process and sets MPI_ERRORS_RETURN.
 mpi_stubs_add_test_executable(test_collective_root test_collective_root.c)
 add_test(NAME CollectiveRoot COMMAND test_collective_root)
+
+# Cartesian, graph and distributed-graph topologies: the queries, and the neighbourhood
+# collectives on them. Portable: the test needs one process and sets MPI_ERRORS_RETURN.
+mpi_stubs_add_test_executable(test_topology test_topology.c)
+add_test(NAME Topology COMMAND test_topology)
