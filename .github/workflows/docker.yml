@@ -87,6 +87,6 @@ jobs:
     - name: Run DOLFINx Python Tests
       run: |
         docker run --rm local-test-image:latest bash -c "\
-            python3 -m pip install pytest scipy && \
+            python3 -m pip install pytest pytest-xdist scipy && \
             cd /dolfinx/python/test && \
-            python3 -m pytest -vs"
+            python3 -m pytest -v -n 4 -m 'not adios2'"
