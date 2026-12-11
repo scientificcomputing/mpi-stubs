@@ -102,6 +102,8 @@ The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linu
 
 * **File I/O**: `MPI_File_*` operations are mapped directly to standard POSIX/C file operations (`open`, `read`, `write`, `pread`, `pwrite`).
 
+* **Info Objects and Names**: Info objects store every (key, value) pair they are given, as MPI-5.0 Chapter 10 requires. Because the stub acts on no hint, each `*_get_info` function returns a new, empty info object. `MPI_INFO_ENV` holds `command`, `argv` and `maxprocs`, and `MPI_Abi_get_info` reports the sizes of `MPI_Aint`, `MPI_Count` and `MPI_Offset`. Communicators, datatypes and windows keep the names set on them; predefined objects are named after their handles.
+
 ## 📜 License
 
 This project is licensed under the MIT License - see the [LICENSE](https://www.google.com/search?q=LICENSE) file for details.

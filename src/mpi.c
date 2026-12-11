@@ -38,7 +38,6 @@ static int next_keyval = HANDLE_OFFSET;
 static int next_errhandler = HANDLE_OFFSET;
 static int next_op_id = HANDLE_OFFSET;
 static int next_group_id = HANDLE_OFFSET;
-static int next_info_id = HANDLE_OFFSET;
 
 /* --- Initialization state --- */
 /* MPI_Initialized stays true after MPI_Finalize; MPI_Finalized becomes true only after MPI_Finalize. */
@@ -196,6 +195,234 @@ static void neighbor_counts(const struct comm_topo *t, int *nin, int *nout) {
 static int neighbor_source_block(const struct comm_topo *t, int i, int nout) {
     if (t->kind == MPI_CART) return t->periods[i / 2] ? (i ^ 1) : -1;
     return i < nout ? i : -1;
+}
+
+static char *dup_string(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *d = (char *)malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
+/* --- Info objects --- */
+/* An info object is a list of (key, value) strings. MPI-5.0 Chapter 10 requires an
+ * implementation to keep every pair it is given, whether or not it recognizes the key, so
+ * the stub stores them all, although it acts on none of them as a hint. A new key goes to
+ * the end of the list, and MPI_Info_get_nthkey numbers the keys in that order.
+ *
+ * User info objects live in info_objs, and the handle of info_objs[i] is HANDLE_OFFSET + i.
+ * A NULL entry is a free slot. MPI_INFO_ENV is the static object info_env. */
+struct info_pair { char *key, *value; };
+struct info_obj { int npairs, cap; struct info_pair *pairs; };
+static struct info_obj **info_objs = NULL;
+static int info_slots = 0;
+static struct info_obj info_env = {0, 0, NULL};
+
+/* Return the object behind handle info, or NULL if info is not a valid info object. */
+static struct info_obj *info_lookup(MPI_Info info) {
+    if (info == MPI_INFO_ENV) return &info_env;
+    intptr_t i = (intptr_t)info - HANDLE_OFFSET;
+    return (i >= 0 && i < info_slots) ? info_objs[i] : NULL;
+}
+
+/* Return the index of key in o, or -1. */
+static int info_find(const struct info_obj *o, const char *key) {
+    for (int i = 0; i < o->npairs; i++)
+        if (strcmp(o->pairs[i].key, key) == 0) return i;
+    return -1;
+}
+
+/* Check a key against MPI-5.0 Chapter 10: at most MPI_MAX_INFO_KEY - 1 characters. */
+static int info_check_key(const char *key) {
+    if (!key) return MPI_ERR_ARG;
+    size_t n = strlen(key);
+    return (n == 0 || n >= MPI_MAX_INFO_KEY) ? MPI_ERR_INFO_KEY : MPI_SUCCESS;
+}
+
+/* Give key the value value in o: replace the value of an existing key, or append a pair. */
+static int info_put(struct info_obj *o, const char *key, const char *value) {
+    char *v = dup_string(value);
+    if (!v) return MPI_ERR_NO_MEM;
+    int i = info_find(o, key);
+    if (i >= 0) {
+        free(o->pairs[i].value);
+        o->pairs[i].value = v;
+        return MPI_SUCCESS;
+    }
+    if (o->npairs == o->cap) {
+        int cap = o->cap ? 2 * o->cap : 4;
+        struct info_pair *p = (struct info_pair *)realloc(o->pairs, (size_t)cap * sizeof(*p));
+        if (!p) { free(v); return MPI_ERR_NO_MEM; }
+        o->pairs = p;
+        o->cap = cap;
+    }
+    char *k = dup_string(key);
+    if (!k) { free(v); return MPI_ERR_NO_MEM; }
+    o->pairs[o->npairs].key = k;
+    o->pairs[o->npairs].value = v;
+    o->npairs++;
+    return MPI_SUCCESS;
+}
+
+static void info_clear(struct info_obj *o) {
+    for (int i = 0; i < o->npairs; i++) { free(o->pairs[i].key); free(o->pairs[i].value); }
+    free(o->pairs);
+    o->pairs = NULL;
+    o->npairs = o->cap = 0;
+}
+
+/* Create an info object that holds the n pairs (keys[i], values[i]) and return its handle
+ * in *info. */
+static int info_new(MPI_Info *info, int n, const char *const keys[], const char *const values[]) {
+    int slot = 0;
+    while (slot < info_slots && info_objs[slot]) slot++;
+    if (slot == info_slots) {
+        int nslots = info_slots ? 2 * info_slots : 16;
+        struct info_obj **p = (struct info_obj **)realloc(info_objs, (size_t)nslots * sizeof(*p));
+        if (!p) return MPI_ERR_NO_MEM;
+        for (int i = info_slots; i < nslots; i++) p[i] = NULL;
+        info_objs = p;
+        info_slots = nslots;
+    }
+    struct info_obj *o = (struct info_obj *)calloc(1, sizeof(*o));
+    if (!o) return MPI_ERR_NO_MEM;
+    for (int i = 0; i < n; i++) {
+        int err = info_put(o, keys[i], values[i]);
+        if (err != MPI_SUCCESS) { info_clear(o); free(o); return err; }
+    }
+    info_objs[slot] = o;
+    *info = (MPI_Info)(intptr_t)(HANDLE_OFFSET + slot);
+    return MPI_SUCCESS;
+}
+
+/* Return 1 if info is a valid info object in which key has the value value. */
+static int info_value_is(MPI_Info info, const char *key, const char *value) {
+    const struct info_obj *o = info_lookup(info);
+    int i = o ? info_find(o, key) : -1;
+    return i >= 0 && strcmp(o->pairs[i].value, value) == 0;
+}
+
+/* Fill o with the keys of MPI_INFO_ENV (MPI-5.0 Section 11.2.1) that the stub knows:
+ * "command" and "argv" from the arguments of the program, and "maxprocs", which is
+ * always 1. o must be empty. */
+static int info_fill_env(struct info_obj *o, int argc, char *argv[]) {
+    int err = info_put(o, "maxprocs", "1");
+    if (err != MPI_SUCCESS || argc < 1 || !argv || !argv[0]) return err;
+    err = info_put(o, "command", argv[0]);
+    if (err != MPI_SUCCESS || argc < 2) return err;
+    /* "argv" holds the arguments after the command, separated by spaces. */
+    size_t len = 0;
+    for (int i = 1; i < argc; i++) len += strlen(argv[i]) + 1;
+    char *args = (char *)malloc(len);
+    if (!args) return MPI_ERR_NO_MEM;
+    args[0] = '\0';
+    for (int i = 1; i < argc; i++) {
+        if (i > 1) strcat(args, " ");
+        strcat(args, argv[i]);
+    }
+    /* A value longer than MPI_MAX_INFO_VAL cannot be stored, so the key is left out. */
+    if (strlen(args) <= MPI_MAX_INFO_VAL) err = info_put(o, "argv", args);
+    free(args);
+    return err;
+}
+
+/* The stub acts on no hint, so the hints in use are always none. MPI-5.0 asks the
+ * *_get_info functions to return a new, empty info object in that case; the caller frees
+ * it with MPI_Info_free. */
+static int no_hints_in_use(MPI_Info *info_used) {
+    if (!info_used) return MPI_ERR_ARG;
+    return info_new(info_used, 0, NULL, NULL);
+}
+
+/* --- Object names --- */
+/* Names set with MPI_Comm_set_name, MPI_Type_set_name and MPI_Win_set_name, keyed by the
+ * kind of object and its handle. An object without an entry has its default name: the
+ * name of the handle for a predefined object, and an empty string otherwise. Freeing an
+ * object removes its entry, because the stub reuses communicator and datatype handles. */
+enum name_kind { NAME_COMM, NAME_TYPE, NAME_WIN };
+struct object_name { int kind; intptr_t handle; char name[MPI_MAX_OBJECT_NAME]; };
+static struct object_name *object_names = NULL;
+static int num_object_names = 0, object_names_cap = 0;
+
+static struct object_name *find_object_name(int kind, intptr_t handle) {
+    for (int i = 0; i < num_object_names; i++)
+        if (object_names[i].kind == kind && object_names[i].handle == handle) return &object_names[i];
+    return NULL;
+}
+
+/* Store name for the object. As MPI-5.0 Section 7.8 specifies, a name longer than
+ * MPI_MAX_OBJECT_NAME - 1 characters is truncated, and trailing spaces are not part of it. */
+static int set_object_name(int kind, intptr_t handle, const char *name) {
+    if (!name) return MPI_ERR_ARG;
+    struct object_name *e = find_object_name(kind, handle);
+    if (!e) {
+        if (num_object_names == object_names_cap) {
+            int cap = object_names_cap ? 2 * object_names_cap : 16;
+            struct object_name *p = (struct object_name *)realloc(object_names, (size_t)cap * sizeof(*p));
+            if (!p) return MPI_ERR_NO_MEM;
+            object_names = p;
+            object_names_cap = cap;
+        }
+        e = &object_names[num_object_names++];
+        e->kind = kind;
+        e->handle = handle;
+    }
+    size_t n = strlen(name);
+    if (n > MPI_MAX_OBJECT_NAME - 1) n = MPI_MAX_OBJECT_NAME - 1;
+    while (n > 0 && name[n - 1] == ' ') n--;
+    memcpy(e->name, name, n);
+    e->name[n] = '\0';
+    return MPI_SUCCESS;
+}
+
+static void drop_object_name(int kind, intptr_t handle) {
+    struct object_name *e = find_object_name(kind, handle);
+    if (e) *e = object_names[--num_object_names];
+}
+
+/* Copy the name of the object, or default_name if none was set, to name (which holds
+ * MPI_MAX_OBJECT_NAME characters) and its length to *resultlen. */
+static int get_object_name(int kind, intptr_t handle, const char *default_name, char *name, int *resultlen) {
+    const struct object_name *e = find_object_name(kind, handle);
+    const char *s = e ? e->name : default_name;
+    if (name) strcpy(name, s);
+    if (resultlen) *resultlen = (int)strlen(s);
+    return MPI_SUCCESS;
+}
+
+/* The default name of a predefined datatype is the name of its handle, or NULL if type is
+ * not predefined. */
+#define TYPE_NAME(t) { t, #t }
+static const struct { MPI_Datatype type; const char *name; } predefined_type_names[] = {
+    TYPE_NAME(MPI_DATATYPE_NULL), TYPE_NAME(MPI_AINT), TYPE_NAME(MPI_COUNT), TYPE_NAME(MPI_OFFSET),
+    TYPE_NAME(MPI_PACKED), TYPE_NAME(MPI_SHORT), TYPE_NAME(MPI_INT), TYPE_NAME(MPI_LONG),
+    TYPE_NAME(MPI_LONG_LONG), TYPE_NAME(MPI_UNSIGNED_SHORT), TYPE_NAME(MPI_UNSIGNED),
+    TYPE_NAME(MPI_UNSIGNED_LONG), TYPE_NAME(MPI_UNSIGNED_LONG_LONG), TYPE_NAME(MPI_FLOAT),
+    TYPE_NAME(MPI_C_FLOAT_COMPLEX), TYPE_NAME(MPI_CXX_FLOAT_COMPLEX), TYPE_NAME(MPI_DOUBLE),
+    TYPE_NAME(MPI_C_DOUBLE_COMPLEX), TYPE_NAME(MPI_CXX_DOUBLE_COMPLEX), TYPE_NAME(MPI_LOGICAL),
+    TYPE_NAME(MPI_INTEGER), TYPE_NAME(MPI_REAL), TYPE_NAME(MPI_COMPLEX),
+    TYPE_NAME(MPI_DOUBLE_PRECISION), TYPE_NAME(MPI_DOUBLE_COMPLEX), TYPE_NAME(MPI_CHARACTER),
+    TYPE_NAME(MPI_LONG_DOUBLE), TYPE_NAME(MPI_C_LONG_DOUBLE_COMPLEX),
+    TYPE_NAME(MPI_CXX_LONG_DOUBLE_COMPLEX), TYPE_NAME(MPI_FLOAT_INT), TYPE_NAME(MPI_DOUBLE_INT),
+    TYPE_NAME(MPI_LONG_INT), TYPE_NAME(MPI_2INT), TYPE_NAME(MPI_SHORT_INT),
+    TYPE_NAME(MPI_LONG_DOUBLE_INT), TYPE_NAME(MPI_2REAL), TYPE_NAME(MPI_2DOUBLE_PRECISION),
+    TYPE_NAME(MPI_2INTEGER), TYPE_NAME(MPI_C_BOOL), TYPE_NAME(MPI_CXX_BOOL), TYPE_NAME(MPI_WCHAR),
+    TYPE_NAME(MPI_INT8_T), TYPE_NAME(MPI_UINT8_T), TYPE_NAME(MPI_CHAR), TYPE_NAME(MPI_SIGNED_CHAR),
+    TYPE_NAME(MPI_UNSIGNED_CHAR), TYPE_NAME(MPI_BYTE), TYPE_NAME(MPI_INT16_T),
+    TYPE_NAME(MPI_UINT16_T), TYPE_NAME(MPI_INT32_T), TYPE_NAME(MPI_UINT32_T),
+    TYPE_NAME(MPI_INT64_T), TYPE_NAME(MPI_UINT64_T), TYPE_NAME(MPI_LOGICAL1),
+    TYPE_NAME(MPI_INTEGER1), TYPE_NAME(MPI_LOGICAL2), TYPE_NAME(MPI_INTEGER2), TYPE_NAME(MPI_REAL2),
+    TYPE_NAME(MPI_LOGICAL4), TYPE_NAME(MPI_INTEGER4), TYPE_NAME(MPI_REAL4), TYPE_NAME(MPI_COMPLEX4),
+    TYPE_NAME(MPI_LOGICAL8), TYPE_NAME(MPI_INTEGER8), TYPE_NAME(MPI_REAL8), TYPE_NAME(MPI_COMPLEX8),
+    TYPE_NAME(MPI_LOGICAL16), TYPE_NAME(MPI_INTEGER16), TYPE_NAME(MPI_REAL16),
+    TYPE_NAME(MPI_COMPLEX16), TYPE_NAME(MPI_COMPLEX32),
+};
+#undef TYPE_NAME
+
+static const char *predefined_type_name(MPI_Datatype type) {
+    for (size_t i = 0; i < sizeof(predefined_type_names) / sizeof(predefined_type_names[0]); i++)
+        if (predefined_type_names[i].type == type) return predefined_type_names[i].name;
+    return NULL;
 }
 
 /* --- Data Types --- */
@@ -399,7 +626,18 @@ static void duplicate_comm_attributes(int old_cid, int new_cid, MPI_Comm oldcomm
  * ========================================================================= */
 int MPI_Abi_get_fortran_booleans(int logical_size, void *logical_true, void *logical_false, int *is_set) { if(is_set)*is_set=0; return MPI_SUCCESS; }
 int MPI_Abi_get_fortran_info(MPI_Info *info) { if(info)*info=MPI_INFO_NULL; return MPI_SUCCESS; }
-int MPI_Abi_get_info(MPI_Info *info) { if(info)*info=MPI_INFO_NULL; return MPI_SUCCESS; }
+int MPI_Abi_get_info(MPI_Info *info) {
+    if (!info) return MPI_ERR_ARG;
+    /* The predefined keys of MPI-5.0 Section 20.3: the sizes in bytes of the integer types
+     * that the ABI leaves to the platform. */
+    char aint[24], count[24], offset[24];
+    snprintf(aint, sizeof(aint), "%zu", sizeof(MPI_Aint));
+    snprintf(count, sizeof(count), "%zu", sizeof(MPI_Count));
+    snprintf(offset, sizeof(offset), "%zu", sizeof(MPI_Offset));
+    const char *const keys[] = {"mpi_aint_size", "mpi_count_size", "mpi_offset_size"};
+    const char *const values[] = {aint, count, offset};
+    return info_new(info, 3, keys, values);
+}
 int MPI_Abi_get_version(int *abi_major, int *abi_minor) { if(abi_major)*abi_major=MPI_ABI_VERSION; if(abi_minor)*abi_minor=MPI_ABI_SUBVERSION; return MPI_SUCCESS; }
 int MPI_Abi_set_fortran_booleans(int logical_size, void *logical_true, void *logical_false) { return MPI_SUCCESS; }
 int MPI_Abi_set_fortran_info(MPI_Info info) { return MPI_SUCCESS; }
@@ -617,14 +855,20 @@ int MPI_Comm_free(MPI_Comm *comm) {
             keyval_registry[kv].delete_fn(*comm, kv, val, keyval_registry[kv].extra_state);
     }
     if (c >= 0 && c < MAX_COMM_IDS) { comm_active[c] = 0; set_comm_topology(c, NULL); }
+    drop_object_name(NAME_COMM, (intptr_t)*comm);
     *comm = MPI_COMM_NULL;
     return MPI_SUCCESS;
 }
 int MPI_Comm_free_keyval(int *comm_keyval) { if(comm_keyval)*comm_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
 int MPI_Comm_get_attr(MPI_Comm comm, int comm_keyval, void *attribute_val, int *flag) { static int tag_ub=32767, host=MPI_PROC_NULL, io=MPI_ANY_SOURCE, wtime_is_global=1; if(comm_keyval==MPI_TAG_UB){ *(void**)attribute_val=&tag_ub; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_HOST){ *(void**)attribute_val=&host; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_IO){ *(void**)attribute_val=&io; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_WTIME_IS_GLOBAL){ *(void**)attribute_val=&wtime_is_global; *flag=1; return MPI_SUCCESS; } int c=(int)(intptr_t)comm; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ *(void**)attribute_val=comm_attrs[i].attr_val; *flag=1; return MPI_SUCCESS; } } *flag=0; return MPI_SUCCESS; }
 int MPI_Comm_get_errhandler(MPI_Comm comm, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
-int MPI_Comm_get_info(MPI_Comm comm, MPI_Info *info_used) { if(info_used)*info_used=MPI_INFO_NULL; return MPI_SUCCESS; }
-int MPI_Comm_get_name(MPI_Comm comm, char *comm_name, int *resultlen) { const char* name="MPI_STUB_COMM"; if(comm_name)strncpy(comm_name,name,MPI_MAX_OBJECT_NAME); if(resultlen)*resultlen=strlen(name); return MPI_SUCCESS; }
+int MPI_Comm_get_info(MPI_Comm comm, MPI_Info *info_used) { return comm == MPI_COMM_NULL ? MPI_ERR_COMM : no_hints_in_use(info_used); }
+int MPI_Comm_get_name(MPI_Comm comm, char *comm_name, int *resultlen) {
+    const char *default_name = comm == MPI_COMM_WORLD ? "MPI_COMM_WORLD"
+                             : comm == MPI_COMM_SELF  ? "MPI_COMM_SELF"
+                             : comm == MPI_COMM_NULL  ? "MPI_COMM_NULL" : "";
+    return get_object_name(NAME_COMM, (intptr_t)comm, default_name, comm_name, resultlen);
+}
 int MPI_Comm_get_parent(MPI_Comm *parent) { if(parent)*parent=MPI_COMM_NULL; return MPI_SUCCESS; }
 int MPI_Comm_group(MPI_Comm comm, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *newcomm, MPI_Request *request) { int err=MPI_Comm_dup(comm,newcomm); if(request)*request=MPI_REQUEST_NULL; return err; }
@@ -637,7 +881,10 @@ int MPI_Comm_remote_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI
 int MPI_Comm_set_attr(MPI_Comm comm, int comm_keyval, void *attribute_val) { int c=(int)(intptr_t)comm; int free_slot=-1; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ comm_attrs[i].attr_val=attribute_val; return MPI_SUCCESS; } if(comm_attrs[i].comm==0&&free_slot==-1) free_slot=i; } if(free_slot!=-1){ comm_attrs[free_slot].comm=c; comm_attrs[free_slot].keyval=comm_keyval; comm_attrs[free_slot].attr_val=attribute_val; }else if(num_comm_attrs<MAX_COMM_ATTRS){ comm_attrs[num_comm_attrs].comm=c; comm_attrs[num_comm_attrs].keyval=comm_keyval; comm_attrs[num_comm_attrs].attr_val=attribute_val; num_comm_attrs++; } return MPI_SUCCESS; }
 int MPI_Comm_set_errhandler(MPI_Comm comm, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
 int MPI_Comm_set_info(MPI_Comm comm, MPI_Info info) { return MPI_SUCCESS; }
-int MPI_Comm_set_name(MPI_Comm comm, const char *comm_name) { return MPI_SUCCESS; }
+int MPI_Comm_set_name(MPI_Comm comm, const char *comm_name) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    return set_object_name(NAME_COMM, (intptr_t)comm, comm_name);
+}
 int MPI_Comm_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI_SUCCESS; }
 /* The stub has one process and no process manager, so it cannot start processes. Spawning
  * fails with MPI_ERR_SPAWN, as in an MPI run without a process manager, and every entry of
@@ -668,7 +915,41 @@ int MPI_Comm_spawn_multiple(int count, char *array_of_commands[], char **array_o
     return spawn_fails(nprocs, intercomm, array_of_errcodes);
 }
 int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *newcomm) { if(newcomm)*newcomm=(color==MPI_UNDEFINED)?MPI_COMM_NULL:(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, MPI_Comm *newcomm) { if(newcomm)*newcomm=(split_type==MPI_UNDEFINED)?MPI_COMM_NULL:(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
+/* With one process, a split either gives a communicator of that process or MPI_COMM_NULL.
+ * The rules follow MPI-5.0 Section 7.4.2:
+ * - MPI_COMM_TYPE_SHARED: the process shares memory with itself.
+ * - MPI_COMM_TYPE_HW_GUIDED: the info key "mpi_hw_resource_type" must have a value the
+ *   implementation recognizes. The stub recognizes only the reserved value
+ *   "mpi_shared_memory", which the standard makes equivalent to MPI_COMM_TYPE_SHARED.
+ * - MPI_COMM_TYPE_RESOURCE_GUIDED: as HW_GUIDED, or the key "mpi_pset_name" names one of
+ *   the two process sets, "mpi://WORLD" and "mpi://SELF".
+ * - MPI_COMM_TYPE_HW_UNGUIDED: the new group must be a strict subset of the old one, and a
+ *   group of one process has none. */
+int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, MPI_Comm *newcomm) {
+    if (!newcomm) return MPI_ERR_ARG;
+    int member;
+    switch (split_type) {
+        case MPI_UNDEFINED:
+        case MPI_COMM_TYPE_HW_UNGUIDED:
+            member = 0;
+            break;
+        case MPI_COMM_TYPE_SHARED:
+            member = 1;
+            break;
+        case MPI_COMM_TYPE_HW_GUIDED:
+            member = info_value_is(info, "mpi_hw_resource_type", "mpi_shared_memory");
+            break;
+        case MPI_COMM_TYPE_RESOURCE_GUIDED:
+            member = info_value_is(info, "mpi_hw_resource_type", "mpi_shared_memory")
+                  || info_value_is(info, "mpi_pset_name", "mpi://WORLD")
+                  || info_value_is(info, "mpi_pset_name", "mpi://SELF");
+            break;
+        default:
+            return MPI_ERR_ARG;
+    }
+    *newcomm = member ? (MPI_Comm)(intptr_t)allocate_comm_id() : MPI_COMM_NULL;
+    return MPI_SUCCESS;
+}
 int MPI_Comm_test_inter(MPI_Comm comm, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
 
 int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Win win) { return MPI_SUCCESS; }
@@ -825,7 +1106,7 @@ int MPI_File_get_atomicity(MPI_File fh, int *flag) { if(flag)*flag=0; return MPI
 int MPI_File_get_byte_offset(MPI_File fh, MPI_Offset offset, MPI_Offset *disp) { if(disp)*disp=offset; return MPI_SUCCESS; }
 int MPI_File_get_errhandler(MPI_File file, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
 int MPI_File_get_group(MPI_File fh, MPI_Group *group) { if(group)*group=MPI_GROUP_NULL; return MPI_SUCCESS; }
-int MPI_File_get_info(MPI_File fh, MPI_Info *info_used) { if(info_used)*info_used=MPI_INFO_NULL; return MPI_SUCCESS; }
+int MPI_File_get_info(MPI_File fh, MPI_Info *info_used) { return fh == MPI_FILE_NULL ? MPI_ERR_FILE : no_hints_in_use(info_used); }
 int MPI_File_get_position(MPI_File fh, MPI_Offset *offset) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(offset)*offset=lseek(fd,0,SEEK_CUR); return MPI_SUCCESS; }
 int MPI_File_get_position_shared(MPI_File fh, MPI_Offset *offset) { return MPI_File_get_position(fh,offset); }
 int MPI_File_get_size(MPI_File fh, MPI_Offset *size) { struct stat st; int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(fstat(fd,&st)!=0)return MPI_ERR_IO; if(size)*size=st.st_size; return MPI_SUCCESS; }
@@ -1074,20 +1355,144 @@ int MPI_Ineighbor_alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[],
 int MPI_Ineighbor_alltoallw(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Neighbor_alltoallw(sendbuf,sendcounts,sdispls,sendtypes,recvbuf,recvcounts,rdispls,recvtypes,comm); }
 int MPI_Ineighbor_alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_Neighbor_alltoallw_c(sendbuf,sendcounts,sdispls,sendtypes,recvbuf,recvcounts,rdispls,recvtypes,comm); }
 
-int MPI_Info_create(MPI_Info *info) { if(info)*info=(MPI_Info)(intptr_t)next_info_id++; return MPI_SUCCESS; }
-int MPI_Info_create_env(int argc, char *argv[], MPI_Info *info) { if(info)*info=(MPI_Info)(intptr_t)next_info_id++; return MPI_SUCCESS; }
-int MPI_Info_delete(MPI_Info info, const char *key) { return MPI_SUCCESS; }
-int MPI_Info_dup(MPI_Info info, MPI_Info *newinfo) { if(newinfo)*newinfo=info; return MPI_SUCCESS; }
-int MPI_Info_free(MPI_Info *info) { if(info)*info=MPI_INFO_NULL; return MPI_SUCCESS; }
-int MPI_Info_get(MPI_Info info, const char *key, int valuelen, char *value, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
-int MPI_Info_get_nkeys(MPI_Info info, int *nkeys) { if(nkeys)*nkeys=0; return MPI_SUCCESS; }
-int MPI_Info_get_nthkey(MPI_Info info, int n, char *key) { if(key)key[0]='\0'; return MPI_SUCCESS; }
-int MPI_Info_get_string(MPI_Info info, const char *key, int *buflen, char *value, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
-int MPI_Info_get_valuelen(MPI_Info info, const char *key, int *valuelen, int *flag) { if(valuelen)*valuelen=0; if(flag)*flag=0; return MPI_SUCCESS; }
-int MPI_Info_set(MPI_Info info, const char *key, const char *value) { return MPI_SUCCESS; }
+int MPI_Info_create(MPI_Info *info) {
+    if (!info) return MPI_ERR_ARG;
+    return info_new(info, 0, NULL, NULL);
+}
+int MPI_Info_create_env(int argc, char *argv[], MPI_Info *info) {
+    if (!info) return MPI_ERR_ARG;
+    MPI_Info env;
+    int err = info_new(&env, 0, NULL, NULL);
+    if (err != MPI_SUCCESS) return err;
+    err = info_fill_env(info_lookup(env), argc, argv);
+    if (err != MPI_SUCCESS) { MPI_Info_free(&env); return err; }
+    *info = env;
+    return MPI_SUCCESS;
+}
+int MPI_Info_delete(MPI_Info info, const char *key) {
+    struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    int err = info_check_key(key);
+    if (err != MPI_SUCCESS) return err;
+    int i = info_find(o, key);
+    if (i < 0) return MPI_ERR_INFO_NOKEY;
+    free(o->pairs[i].key);
+    free(o->pairs[i].value);
+    /* Keep the order of the other keys. */
+    memmove(&o->pairs[i], &o->pairs[i + 1], (size_t)(o->npairs - i - 1) * sizeof(o->pairs[0]));
+    o->npairs--;
+    return MPI_SUCCESS;
+}
+int MPI_Info_dup(MPI_Info info, MPI_Info *newinfo) {
+    const struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    if (!newinfo) return MPI_ERR_ARG;
+    MPI_Info dup;
+    int err = info_new(&dup, 0, NULL, NULL);
+    if (err != MPI_SUCCESS) return err;
+    /* info_new may move info_objs, but not the objects it points to, so o stays valid. */
+    struct info_obj *d = info_lookup(dup);
+    for (int i = 0; i < o->npairs && err == MPI_SUCCESS; i++)
+        err = info_put(d, o->pairs[i].key, o->pairs[i].value);
+    if (err != MPI_SUCCESS) { MPI_Info_free(&dup); return err; }
+    *newinfo = dup;
+    return MPI_SUCCESS;
+}
+int MPI_Info_free(MPI_Info *info) {
+    if (!info) return MPI_ERR_ARG;
+    /* MPI_INFO_ENV is predefined, so it cannot be freed. */
+    intptr_t i = (intptr_t)*info - HANDLE_OFFSET;
+    if (i < 0 || i >= info_slots || !info_objs[i]) return MPI_ERR_INFO;
+    info_clear(info_objs[i]);
+    free(info_objs[i]);
+    info_objs[i] = NULL;
+    *info = MPI_INFO_NULL;
+    return MPI_SUCCESS;
+}
+/* Deprecated since MPI-4.0. In C, value holds valuelen characters plus the null terminator. */
+int MPI_Info_get(MPI_Info info, const char *key, int valuelen, char *value, int *flag) {
+    const struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    int err = info_check_key(key);
+    if (err != MPI_SUCCESS) return err;
+    if (!flag || !value || valuelen < 0) return MPI_ERR_ARG;
+    int i = info_find(o, key);
+    *flag = i >= 0;
+    if (i >= 0) {
+        size_t n = strlen(o->pairs[i].value);
+        if (n > (size_t)valuelen) n = (size_t)valuelen;
+        memcpy(value, o->pairs[i].value, n);
+        value[n] = '\0';
+    }
+    return MPI_SUCCESS;
+}
+int MPI_Info_get_nkeys(MPI_Info info, int *nkeys) {
+    const struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    if (!nkeys) return MPI_ERR_ARG;
+    *nkeys = o->npairs;
+    return MPI_SUCCESS;
+}
+int MPI_Info_get_nthkey(MPI_Info info, int n, char *key) {
+    const struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    if (!key || n < 0 || n >= o->npairs) return MPI_ERR_ARG;
+    strcpy(key, o->pairs[n].key);
+    return MPI_SUCCESS;
+}
+/* On input, *buflen is the size of value, including the null terminator. On output, it is
+ * the size needed. A value that does not fit is truncated, and with *buflen = 0, value is
+ * not touched (MPI-5.0 Chapter 10). */
+int MPI_Info_get_string(MPI_Info info, const char *key, int *buflen, char *value, int *flag) {
+    const struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    int err = info_check_key(key);
+    if (err != MPI_SUCCESS) return err;
+    if (!buflen || !flag || *buflen < 0 || (*buflen > 0 && !value)) return MPI_ERR_ARG;
+    int i = info_find(o, key);
+    *flag = i >= 0;
+    if (i < 0) return MPI_SUCCESS;
+    size_t len = strlen(o->pairs[i].value);
+    if (*buflen > 0) {
+        size_t n = len < (size_t)*buflen - 1 ? len : (size_t)*buflen - 1;
+        memcpy(value, o->pairs[i].value, n);
+        value[n] = '\0';
+    }
+    *buflen = (int)len + 1;
+    return MPI_SUCCESS;
+}
+/* Deprecated since MPI-4.0. *valuelen excludes the null terminator, and is not touched
+ * when key is not set. */
+int MPI_Info_get_valuelen(MPI_Info info, const char *key, int *valuelen, int *flag) {
+    const struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    int err = info_check_key(key);
+    if (err != MPI_SUCCESS) return err;
+    if (!valuelen || !flag) return MPI_ERR_ARG;
+    int i = info_find(o, key);
+    *flag = i >= 0;
+    if (i >= 0) *valuelen = (int)strlen(o->pairs[i].value);
+    return MPI_SUCCESS;
+}
+int MPI_Info_set(MPI_Info info, const char *key, const char *value) {
+    struct info_obj *o = info_lookup(info);
+    if (!o) return MPI_ERR_INFO;
+    int err = info_check_key(key);
+    if (err != MPI_SUCCESS) return err;
+    if (!value) return MPI_ERR_ARG;
+    if (strlen(value) > MPI_MAX_INFO_VAL) return MPI_ERR_INFO_VALUE;
+    return info_put(o, key, value);
+}
 
-int MPI_Init(int *argc, char ***argv) { mpi_is_initialized = 1; return MPI_SUCCESS; }
-int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) { mpi_is_initialized = 1; if(provided)*provided=MPI_STUB_THREAD_LEVEL; return MPI_SUCCESS; }
+int MPI_Init(int *argc, char ***argv) {
+    mpi_is_initialized = 1;
+    info_clear(&info_env);
+    return info_fill_env(&info_env, argc ? *argc : 0, argv ? *argv : NULL);
+}
+int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
+    if (provided) *provided = MPI_STUB_THREAD_LEVEL;
+    return MPI_Init(argc, argv);
+}
 int MPI_Initialized(int *flag) { if(flag)*flag=mpi_is_initialized; return MPI_SUCCESS; }
 
 int MPI_Intercomm_create(MPI_Comm local_comm, int local_leader, MPI_Comm peer_comm, int remote_leader, int tag, MPI_Comm *newintercomm) { if(newintercomm)*newintercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
@@ -1401,10 +1806,19 @@ int MPI_Session_detach_buffer_c(MPI_Session session, void *buffer_addr, MPI_Coun
 int MPI_Session_finalize(MPI_Session *session) { if(session)*session=MPI_SESSION_NULL; return MPI_SUCCESS; }
 int MPI_Session_flush_buffer(MPI_Session session) { return MPI_SUCCESS; }
 int MPI_Session_get_errhandler(MPI_Session session, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
-int MPI_Session_get_info(MPI_Session session, MPI_Info *info_used) { if(info_used)*info_used=MPI_INFO_NULL; return MPI_SUCCESS; }
+int MPI_Session_get_info(MPI_Session session, MPI_Info *info_used) { return session == MPI_SESSION_NULL ? MPI_ERR_SESSION : no_hints_in_use(info_used); }
 int MPI_Session_get_nth_pset(MPI_Session session, MPI_Info info, int n, int *pset_len, char *pset_name) { if(pset_len)*pset_len=0; return MPI_SUCCESS; }
 int MPI_Session_get_num_psets(MPI_Session session, MPI_Info info, int *npset_names) { if(npset_names)*npset_names=0; return MPI_SUCCESS; }
-int MPI_Session_get_pset_info(MPI_Session session, const char *pset_name, MPI_Info *info) { if(info)*info=MPI_INFO_NULL; return MPI_SUCCESS; }
+/* The two process sets every implementation provides, "mpi://WORLD" and "mpi://SELF",
+ * both hold the one process. MPI-5.0 Section 11.3.3 requires the key "mpi_size". */
+int MPI_Session_get_pset_info(MPI_Session session, const char *pset_name, MPI_Info *info) {
+    if (session == MPI_SESSION_NULL) return MPI_ERR_SESSION;
+    if (!pset_name || !info) return MPI_ERR_ARG;
+    if (strcmp(pset_name, "mpi://WORLD") != 0 && strcmp(pset_name, "mpi://SELF") != 0) return MPI_ERR_ARG;
+    const char *const keys[] = {"mpi_size"};
+    const char *const values[] = {"1"};
+    return info_new(info, 1, keys, values);
+}
 int MPI_Session_iflush_buffer(MPI_Session session, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Session_init(MPI_Info info, MPI_Errhandler errhandler, MPI_Session *session) { if(session)*session=(MPI_Session)(intptr_t)1; return MPI_SUCCESS; }
 int MPI_Session_set_errhandler(MPI_Session session, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
@@ -1494,7 +1908,7 @@ int MPI_Type_create_subarray(int ndims, const int array_of_sizes[], const int ar
 int MPI_Type_create_subarray_c(int ndims, const MPI_Count array_of_sizes[], const MPI_Count array_of_subsizes[], const MPI_Count array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total_sub=1,total=1,start_off=0,mult=1; if(order==MPI_ORDER_C){ for(int i=ndims-1;i>=0;i--){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; }else{ for(int i=0;i<ndims;i++){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; } custom_type_sizes[id]=total_sub*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype)+start_off*get_type_extent(oldtype); } } return MPI_SUCCESS; }
 int MPI_Type_delete_attr(MPI_Datatype datatype, int type_keyval) { return MPI_SUCCESS; }
 int MPI_Type_dup(MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=get_type_size(oldtype); custom_type_extents[id]=get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_free(MPI_Datatype *datatype) { if(datatype&&*datatype!=MPI_DATATYPE_NULL){ int id=(int)(intptr_t)*datatype; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES)type_active[id]=0; *datatype=MPI_DATATYPE_NULL; } return MPI_SUCCESS; }
+int MPI_Type_free(MPI_Datatype *datatype) { if(datatype&&*datatype!=MPI_DATATYPE_NULL){ int id=(int)(intptr_t)*datatype; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES)type_active[id]=0; drop_object_name(NAME_TYPE, (intptr_t)*datatype); *datatype=MPI_DATATYPE_NULL; } return MPI_SUCCESS; }
 int MPI_Type_free_keyval(int *type_keyval) { if(type_keyval)*type_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
 int MPI_Type_get_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
 int MPI_Type_get_contents(MPI_Datatype datatype, int max_integers, int max_addresses, int max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Datatype array_of_datatypes[]) { return MPI_SUCCESS; }
@@ -1504,7 +1918,10 @@ int MPI_Type_get_envelope_c(MPI_Datatype datatype, MPI_Count *num_integers, MPI_
 int MPI_Type_get_extent(MPI_Datatype datatype, MPI_Aint *lb, MPI_Aint *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
 int MPI_Type_get_extent_c(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
 int MPI_Type_get_extent_x(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
-int MPI_Type_get_name(MPI_Datatype datatype, char *type_name, int *resultlen) { const char* name="MPI_STUB_TYPE"; if(type_name)strncpy(type_name,name,MPI_MAX_OBJECT_NAME); if(resultlen)*resultlen=strlen(name); return MPI_SUCCESS; }
+int MPI_Type_get_name(MPI_Datatype datatype, char *type_name, int *resultlen) {
+    const char *default_name = predefined_type_name(datatype);
+    return get_object_name(NAME_TYPE, (intptr_t)datatype, default_name ? default_name : "", type_name, resultlen);
+}
 int MPI_Type_get_true_extent(MPI_Datatype datatype, MPI_Aint *true_lb, MPI_Aint *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
 int MPI_Type_get_true_extent_c(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
 int MPI_Type_get_true_extent_x(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
@@ -1513,7 +1930,10 @@ int MPI_Type_indexed(int count, const int array_of_blocklengths[], const int arr
 int MPI_Type_indexed_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
 int MPI_Type_match_size(int typeclass, int size, MPI_Datatype *datatype) { if(datatype)*datatype=MPI_DATATYPE_NULL; return MPI_SUCCESS; }
 int MPI_Type_set_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val) { return MPI_SUCCESS; }
-int MPI_Type_set_name(MPI_Datatype datatype, const char *type_name) { return MPI_SUCCESS; }
+int MPI_Type_set_name(MPI_Datatype datatype, const char *type_name) {
+    if (datatype == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    return set_object_name(NAME_TYPE, (intptr_t)datatype, type_name);
+}
 int MPI_Type_size(MPI_Datatype datatype, int *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
 int MPI_Type_size_c(MPI_Datatype datatype, MPI_Count *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
 int MPI_Type_size_x(MPI_Datatype datatype, MPI_Count *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
@@ -1631,20 +2051,25 @@ int MPI_Win_flush_all(MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush_local_all(MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush_local(int rank, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush(int rank, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_free(MPI_Win *win) { if(win)*win=MPI_WIN_NULL; return MPI_SUCCESS; }
+int MPI_Win_free(MPI_Win *win) { if(win){ drop_object_name(NAME_WIN, (intptr_t)*win); *win=MPI_WIN_NULL; } return MPI_SUCCESS; }
 int MPI_Win_free_keyval(int *win_keyval) { if(win_keyval)*win_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
 int MPI_Win_get_attr(MPI_Win win, int win_keyval, void *attribute_val, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
 int MPI_Win_get_errhandler(MPI_Win win, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
 int MPI_Win_get_group(MPI_Win win, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
-int MPI_Win_get_info(MPI_Win win, MPI_Info *info_used) { if(info_used)*info_used=MPI_INFO_NULL; return MPI_SUCCESS; }
-int MPI_Win_get_name(MPI_Win win, char *win_name, int *resultlen) { const char* name="MPI_STUB_WIN"; if(win_name)strncpy(win_name,name,MPI_MAX_OBJECT_NAME); if(resultlen)*resultlen=strlen(name); return MPI_SUCCESS; }
+int MPI_Win_get_info(MPI_Win win, MPI_Info *info_used) { return win == MPI_WIN_NULL ? MPI_ERR_WIN : no_hints_in_use(info_used); }
+int MPI_Win_get_name(MPI_Win win, char *win_name, int *resultlen) {
+    return get_object_name(NAME_WIN, (intptr_t)win, win == MPI_WIN_NULL ? "MPI_WIN_NULL" : "", win_name, resultlen);
+}
 int MPI_Win_lock_all(int assert, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_lock(int lock_type, int rank, int assert, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_post(MPI_Group group, int assert, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_set_attr(MPI_Win win, int win_keyval, void *attribute_val) { return MPI_SUCCESS; }
 int MPI_Win_set_errhandler(MPI_Win win, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
 int MPI_Win_set_info(MPI_Win win, MPI_Info info) { return MPI_SUCCESS; }
-int MPI_Win_set_name(MPI_Win win, const char *win_name) { return MPI_SUCCESS; }
+int MPI_Win_set_name(MPI_Win win, const char *win_name) {
+    if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
+    return set_object_name(NAME_WIN, (intptr_t)win, win_name);
+}
 int MPI_Win_shared_query_c(MPI_Win win, int rank, MPI_Aint *size, MPI_Aint *disp_unit, void *baseptr) { if(size)*size=0; if(disp_unit)*disp_unit=1; if(baseptr)*(void**)baseptr=NULL; return MPI_SUCCESS; }
 int MPI_Win_shared_query(MPI_Win win, int rank, MPI_Aint *size, int *disp_unit, void *baseptr) { if(size)*size=0; if(disp_unit)*disp_unit=1; if(baseptr)*(void**)baseptr=NULL; return MPI_SUCCESS; }
 int MPI_Win_start(MPI_Group group, int assert, MPI_Win win) { return MPI_SUCCESS; }
