@@ -12,6 +12,7 @@
  *
  * Because the test sets MPI_ERRORS_RETURN on MPI_COMM_WORLD and needs only one
  * process, it runs against any MPI. */
+#include <limits.h>
 #include <mpi.h>
 #include <stdio.h>
 
@@ -33,6 +34,50 @@ static void test_dims_create(void)
   CHECK(ones[0] == 1 && ones[1] == 1 && ones[2] == 1);
   int bad[2] = {4, 0}; /* 6 nodes cannot have a dimension of length 4 */
   CHECK(MPI_Dims_create(6, 2, bad) != MPI_SUCCESS);
+
+  /* The most balanced split, which giving each prime factor to the smallest dimension
+   * misses: that rule gives 18 x 10 for 180 nodes. */
+  int d180[2] = {0, 0};
+  CHECK(MPI_Dims_create(180, 2, d180) == MPI_SUCCESS);
+  CHECK(d180[0] == 15 && d180[1] == 12);
+  int d72[3] = {0, 0, 0};
+  CHECK(MPI_Dims_create(72, 3, d72) == MPI_SUCCESS);
+  CHECK(d72[0] == 6 && d72[1] == 4 && d72[2] == 3);
+  int prime[2] = {0, 0};
+  CHECK(MPI_Dims_create(7919, 2, prime) == MPI_SUCCESS);
+  CHECK(prime[0] == 7919 && prime[1] == 1);
+
+  /* Fixed dimensions whose product overflows a 64-bit integer. */
+  int huge[4] = {INT_MAX, INT_MAX, INT_MAX, 0};
+  CHECK(MPI_Dims_create(6, 4, huge) != MPI_SUCCESS);
+}
+
+/* A delete callback runs while the communicator is still valid, topology included. */
+static int seen_topology = -1, seen_ndims = -1;
+static int record_topology(MPI_Comm comm, int keyval, void* value, void* extra)
+{
+  (void)keyval;
+  (void)value;
+  (void)extra;
+  MPI_Topo_test(comm, &seen_topology);
+  MPI_Cartdim_get(comm, &seen_ndims);
+  return MPI_SUCCESS;
+}
+
+static void test_delete_callback_sees_topology(void)
+{
+  const int dims[3] = {1, 1, 1}, periods[3] = {0, 0, 0};
+  MPI_Comm cart;
+  CHECK(MPI_Cart_create(MPI_COMM_WORLD, 3, dims, periods, 0, &cart) == MPI_SUCCESS);
+  int keyval = MPI_KEYVAL_INVALID;
+  CHECK(MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, record_topology, &keyval, NULL)
+        == MPI_SUCCESS);
+  static int value = 1;
+  CHECK(MPI_Comm_set_attr(cart, keyval, &value) == MPI_SUCCESS);
+  CHECK(MPI_Comm_free(&cart) == MPI_SUCCESS);
+  CHECK(cart == MPI_COMM_NULL);
+  CHECK(seen_topology == MPI_CART && seen_ndims == 3);
+  MPI_Comm_free_keyval(&keyval);
 }
 
 /* A 2-D grid: dimension 0 is periodic, dimension 1 is not. */
@@ -213,6 +258,7 @@ int main(int argc, char** argv)
   MPI_Comm_set_errhandler(MPI_COMM_WORLD, MPI_ERRORS_RETURN);
 
   test_dims_create();
+  test_delete_callback_sees_topology();
   test_cart();
   test_graph();
   test_dist_graph();

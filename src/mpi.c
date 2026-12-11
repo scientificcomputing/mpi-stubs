@@ -142,18 +142,28 @@ static int num_comm_attrs = 0;
 
 #define MAX_WINS 2048
 
-static int allocate_comm_id() {
+/* Mark a free communicator id as active and return it, or return -1 if every id is in use. */
+static int find_free_comm_id(void) {
     for (int i = 0; i < MAX_COMM_IDS; i++) {
         int id = next_comm_id++;
         if (next_comm_id >= MAX_COMM_IDS) next_comm_id = HANDLE_OFFSET;
         if (!comm_active[id]) { comm_active[id] = 1; set_comm_topology(id, NULL); return id; }
     }
-    return HANDLE_OFFSET;
+    return -1;
+}
+
+/* As find_free_comm_id, but when every id is in use, return HANDLE_OFFSET, the id of a
+ * live communicator. Only the constructors without a topology still use this fallback;
+ * code that stores state per id must call find_free_comm_id and handle -1. */
+static int allocate_comm_id() {
+    int id = find_free_comm_id();
+    return id < 0 ? HANDLE_OFFSET : id;
 }
 
 /* Create a communicator with topology t, which it takes ownership of. */
 static int create_topo_comm(struct comm_topo *t, MPI_Comm *newcomm) {
-    int cid = allocate_comm_id();
+    int cid = find_free_comm_id();
+    if (cid < 0) { topo_free(t); return MPI_ERR_INTERN; }
     set_comm_topology(cid, t);
     *newcomm = (MPI_Comm)(intptr_t)cid;
     return MPI_SUCCESS;
@@ -568,7 +578,8 @@ int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
     const struct comm_topo *t = comm_topology(comm);
     struct comm_topo *copy = NULL;
     if (t && !(copy = topo_dup(t))) return MPI_ERR_NO_MEM;
-    int new_cid = allocate_comm_id();
+    int new_cid = find_free_comm_id();
+    if (new_cid < 0) { topo_free(copy); return MPI_ERR_INTERN; }
     *newcomm = (MPI_Comm)(intptr_t)new_cid;
     set_comm_topology(new_cid, copy);
     int c = (int)(intptr_t)comm;
@@ -577,7 +588,23 @@ int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
 }
 int MPI_Comm_dup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm) { return MPI_Comm_dup(comm, newcomm); }
 int MPI_Comm_flush_buffer(MPI_Comm comm) { return MPI_SUCCESS; }
-int MPI_Comm_free(MPI_Comm *comm) { if(comm&&*comm!=MPI_COMM_NULL){ int c=(int)(intptr_t)*comm; if(c>=0&&c<MAX_COMM_IDS){ comm_active[c]=0; set_comm_topology(c,NULL); } extern int num_comm_attrs; for(int i=0;i<MAX_COMM_ATTRS;i++){ if(comm_attrs[i].comm==c){ int kv=comm_attrs[i].keyval; void* val=comm_attrs[i].attr_val; comm_attrs[i].comm=0; if(kv<MAX_KEYVALS&&keyval_registry[kv].delete_fn&&keyval_registry[kv].delete_fn!=MPI_COMM_NULL_DELETE_FN) keyval_registry[kv].delete_fn(*comm,kv,val,keyval_registry[kv].extra_state); } } *comm=MPI_COMM_NULL; } return MPI_SUCCESS; }
+int MPI_Comm_free(MPI_Comm *comm) {
+    if (!comm || *comm == MPI_COMM_NULL) return MPI_SUCCESS;
+    int c = (int)(intptr_t)*comm;
+    /* The attribute delete callbacks run first, because the communicator, including its
+     * topology, must stay valid inside them. */
+    for (int i = 0; i < MAX_COMM_ATTRS; i++) {
+        if (comm_attrs[i].comm != c) continue;
+        int kv = comm_attrs[i].keyval;
+        void *val = comm_attrs[i].attr_val;
+        comm_attrs[i].comm = 0;
+        if (kv < MAX_KEYVALS && keyval_registry[kv].delete_fn && keyval_registry[kv].delete_fn != MPI_COMM_NULL_DELETE_FN)
+            keyval_registry[kv].delete_fn(*comm, kv, val, keyval_registry[kv].extra_state);
+    }
+    if (c >= 0 && c < MAX_COMM_IDS) { comm_active[c] = 0; set_comm_topology(c, NULL); }
+    *comm = MPI_COMM_NULL;
+    return MPI_SUCCESS;
+}
 int MPI_Comm_free_keyval(int *comm_keyval) { if(comm_keyval)*comm_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
 int MPI_Comm_get_attr(MPI_Comm comm, int comm_keyval, void *attribute_val, int *flag) { static int tag_ub=32767, host=MPI_PROC_NULL, io=MPI_ANY_SOURCE, wtime_is_global=1; if(comm_keyval==MPI_TAG_UB){ *(void**)attribute_val=&tag_ub; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_HOST){ *(void**)attribute_val=&host; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_IO){ *(void**)attribute_val=&io; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_WTIME_IS_GLOBAL){ *(void**)attribute_val=&wtime_is_global; *flag=1; return MPI_SUCCESS; } int c=(int)(intptr_t)comm; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ *(void**)attribute_val=comm_attrs[i].attr_val; *flag=1; return MPI_SUCCESS; } } *flag=0; return MPI_SUCCESS; }
 int MPI_Comm_get_errhandler(MPI_Comm comm, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
@@ -604,6 +631,37 @@ int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, M
 int MPI_Comm_test_inter(MPI_Comm comm, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
 
 int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Win win) { return MPI_SUCCESS; }
+/* Search for the most balanced way to write rest as a product of the m factors f[k..m-1],
+ * each at most f[k-1], in non-increasing order. "Most balanced" means the smallest
+ * difference between the largest and the smallest factor; among equally balanced splits,
+ * the one with the smallest largest factor wins, because the search tries it first.
+ * divs holds the divisors of the original number in increasing order. */
+static void dims_search(const int *divs, int ndivs, int rest, int k, int m, int *f, int *best, int *best_spread) {
+    if (k == m - 1) {
+        if (k > 0 && rest > f[k - 1]) return;
+        f[k] = rest;
+        int spread = f[0] - f[m - 1];
+        if (*best_spread < 0 || spread < *best_spread) {
+            *best_spread = spread;
+            for (int j = 0; j < m; j++) best[j] = f[j];
+        }
+        return;
+    }
+    for (int i = 0; i < ndivs; i++) {
+        int d = divs[i];
+        if (k > 0 && d > f[k - 1]) break;
+        if (rest % d != 0) continue;
+        /* The m - k remaining factors are at most d, so d^(m-k) must reach rest. */
+        long long reach = 1;
+        for (int j = 0; j < m - k && reach < rest; j++) reach *= d;
+        if (reach < rest) continue;
+        /* With f[0] fixed, the spread is at least f[0] - d. */
+        if (*best_spread >= 0 && (k == 0 ? 0 : f[0] - d) > *best_spread) continue;
+        f[k] = d;
+        dims_search(divs, ndivs, rest / d, k + 1, m, f, best, best_spread);
+    }
+}
+
 int MPI_Dims_create(int nnodes, int ndims, int dims[]) {
     if (ndims < 0) return MPI_ERR_DIMS;
     if (nnodes < 1) return MPI_ERR_ARG;
@@ -611,30 +669,30 @@ int MPI_Dims_create(int nnodes, int ndims, int dims[]) {
     int nfree = 0;
     for (int d = 0; d < ndims; d++) {
         if (dims[d] < 0) return MPI_ERR_DIMS;
-        if (dims[d] == 0) nfree++; else fixed *= dims[d];
+        if (dims[d] == 0) { nfree++; continue; }
+        fixed *= dims[d];
+        /* Stop before the product can overflow: it may never exceed nnodes. */
+        if (fixed > nnodes) return MPI_ERR_DIMS;
     }
     if (nnodes % fixed != 0) return MPI_ERR_DIMS;
     int rest = (int)(nnodes / fixed);
     if (nfree == 0) return rest == 1 ? MPI_SUCCESS : MPI_ERR_DIMS;
-    /* Give each prime factor of rest, largest first, to the free dimension that is
-     * smallest so far; then fill the free dimensions in non-increasing order. */
+    /* The divisors of rest in increasing order (an int has at most 1600 of them). */
+    int *divs = (int *)malloc(2 * 1600 * sizeof(int));
     int *f = (int *)malloc((size_t)nfree * sizeof(int));
-    if (!f) return MPI_ERR_NO_MEM;
-    for (int k = 0; k < nfree; k++) f[k] = 1;
-    int primes[32], np = 0;
-    for (int p = 2; (long long)p * p <= rest; p++)
-        while (rest % p == 0) { primes[np++] = p; rest /= p; }
-    if (rest > 1) primes[np++] = rest;
-    for (int k = np - 1; k >= 0; k--) {
-        int smallest = 0;
-        for (int m = 1; m < nfree; m++) if (f[m] < f[smallest]) smallest = m;
-        f[smallest] *= primes[k];
+    int *best = (int *)malloc((size_t)nfree * sizeof(int));
+    if (!divs || !f || !best) { free(divs); free(f); free(best); return MPI_ERR_NO_MEM; }
+    int nsmall = 0, nlarge = 0, *large = divs + 1600;
+    for (long long d = 1; d * d <= rest; d++) {
+        if (rest % d != 0) continue;
+        divs[nsmall++] = (int)d;
+        if (d * d != rest) large[nlarge++] = (int)(rest / d);
     }
-    for (int a = 0; a < nfree; a++)
-        for (int b = a + 1; b < nfree; b++)
-            if (f[b] > f[a]) { int tmp = f[a]; f[a] = f[b]; f[b] = tmp; }
-    for (int d = 0, k = 0; d < ndims; d++) if (dims[d] == 0) dims[d] = f[k++];
-    free(f);
+    for (int i = nlarge - 1; i >= 0; i--) divs[nsmall++] = large[i];
+    int best_spread = -1;
+    dims_search(divs, nsmall, rest, 0, nfree, f, best, &best_spread);
+    for (int d = 0, k = 0; d < ndims; d++) if (dims[d] == 0) dims[d] = best[k++];
+    free(divs); free(f); free(best);
     return MPI_SUCCESS;
 }
 int MPI_Dist_graph_create(MPI_Comm comm_old, int n, const int sources[], const int degrees[], const int destinations[], const int weights[], MPI_Info info, int reorder, MPI_Comm *comm_dist_graph) {
@@ -1085,10 +1143,13 @@ static MPI_Aint nbr_offset(const struct nbr_side *s, int i) {
 
 /* Run a neighbourhood collective on comm: copy into each receive block the send block
  * that neighbor_source_block() matches with it. A communicator without a topology gives
- * MPI_ERR_TOPOLOGY. */
+ * MPI_ERR_TOPOLOGY, and MPI_IN_PLACE, which neighbourhood collectives do not allow, gives
+ * MPI_ERR_BUFFER. A send buffer that overlaps the receive buffer is erroneous too, but
+ * safe_memcpy copies with memmove, so the stub does not need to reject it. */
 static int neighbor_exchange(MPI_Comm comm, const struct nbr_side *send, const struct nbr_side *recv) {
     const struct comm_topo *t = comm_topology(comm);
     if (!t) return MPI_ERR_TOPOLOGY;
+    if (is_in_place(send->buf)) return MPI_ERR_BUFFER;
     int nin, nout;
     neighbor_counts(t, &nin, &nout);
     for (int i = 0; i < nin; i++) {
@@ -1139,14 +1200,12 @@ int MPI_Neighbor_alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype 
 int MPI_Neighbor_alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
 int MPI_Neighbor_alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) {
-    if (sendbuf == MPI_IN_PLACE || sendbuf == recvbuf) return MPI_SUCCESS;
     struct nbr_side send = {.buf = sendbuf, .count = 0, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
     send.counts_i = sendcounts; send.displs_i = sdispls;
     recv.counts_i = recvcounts; recv.displs_i = rdispls;
     return neighbor_exchange(comm, &send, &recv);
 }
 int MPI_Neighbor_alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm) {
-    if (sendbuf == MPI_IN_PLACE || sendbuf == recvbuf) return MPI_SUCCESS;
     struct nbr_side send = {.buf = sendbuf, .count = 0, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
     send.counts_c = sendcounts; send.displs_c = sdispls;
     recv.counts_c = recvcounts; recv.displs_c = rdispls;
@@ -1156,14 +1215,12 @@ int MPI_Neighbor_alltoallv_init(const void *sendbuf, const int sendcounts[], con
 int MPI_Neighbor_alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=1; r->is_large_count=1; r->sendbuf=sendbuf; r->sendcounts_c=sendcounts; r->sdispls_c=sdispls; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcounts_c=recvcounts; r->rdispls_c=rdispls; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
 
 int MPI_Neighbor_alltoallw(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) {
-    if (sendbuf == MPI_IN_PLACE) return MPI_SUCCESS;
     struct nbr_side send = {.buf = sendbuf, .count = 0, .type = MPI_BYTE}, recv = {.buf = recvbuf, .count = 0, .type = MPI_BYTE};
     send.counts_i = sendcounts; send.displs_c = sdispls; send.types = sendtypes;
     recv.counts_i = recvcounts; recv.displs_c = rdispls; recv.types = recvtypes;
     return neighbor_exchange(comm, &send, &recv);
 }
 int MPI_Neighbor_alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) {
-    if (sendbuf == MPI_IN_PLACE) return MPI_SUCCESS;
     struct nbr_side send = {.buf = sendbuf, .count = 0, .type = MPI_BYTE}, recv = {.buf = recvbuf, .count = 0, .type = MPI_BYTE};
     send.counts_c = sendcounts; send.displs_c = sdispls; send.types = sendtypes;
     recv.counts_c = recvcounts; recv.displs_c = rdispls; recv.types = recvtypes;
@@ -1291,27 +1348,37 @@ int MPI_Ssend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int des
 int MPI_Ssend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,count,datatype,dest,tag,comm,request); }
 int MPI_Ssend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,(int)count,datatype,dest,tag,comm,request); }
 
-int MPI_Start(MPI_Request *request) { 
+int MPI_Start(MPI_Request *request) {
+    int err = MPI_SUCCESS;
     if(request && *request != MPI_REQUEST_NULL) {
         int rid = (int)(intptr_t)*request;
         if(rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ) {
             PersistReq *r = &persist_queue[rid - PERSIST_ID_OFFSET];
             if(!r->active) return MPI_SUCCESS;
             switch(r->coll_type) {
-                case 1: if(r->is_large_count) MPI_Neighbor_alltoallv_c(r->sendbuf, r->sendcounts_c, r->sdispls_c, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else MPI_Neighbor_alltoallv(r->sendbuf, r->sendcounts_i, r->sdispls_i, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
-                case 2: MPI_Neighbor_allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
-                case 3: MPI_Allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
-                case 4: if(r->is_large_count) MPI_Allgatherv_c(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else MPI_Allgatherv(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
-                case 5: MPI_Allreduce(r->sendbuf, r->recvbuf, r->sendcount, r->sendtype, r->op, r->comm); break;
-                case 6: MPI_Bcast(r->recvbuf, r->recvcount, r->recvtype, r->root, r->comm); break;
-                case 101: MPI_Isend(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, &r->p2p_req); break;
-                case 102: MPI_Irecv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
+                case 1: if(r->is_large_count) err = MPI_Neighbor_alltoallv_c(r->sendbuf, r->sendcounts_c, r->sdispls_c, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Neighbor_alltoallv(r->sendbuf, r->sendcounts_i, r->sdispls_i, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
+                case 2: err = MPI_Neighbor_allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
+                case 3: err = MPI_Allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
+                case 4: if(r->is_large_count) err = MPI_Allgatherv_c(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Allgatherv(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
+                case 5: err = MPI_Allreduce(r->sendbuf, r->recvbuf, r->sendcount, r->sendtype, r->op, r->comm); break;
+                case 6: err = MPI_Bcast(r->recvbuf, r->recvcount, r->recvtype, r->root, r->comm); break;
+                case 101: err = MPI_Isend(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, &r->p2p_req); break;
+                case 102: err = MPI_Irecv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
             }
         }
     }
-    return MPI_SUCCESS; 
+    /* The call that runs the operation can fail, for example a neighbourhood collective on
+     * a communicator without a topology. */
+    return err;
 }
-int MPI_Startall(int count, MPI_Request array_of_requests[]) { for(int i=0;i<count;i++) MPI_Start(&array_of_requests[i]); return MPI_SUCCESS; }
+int MPI_Startall(int count, MPI_Request array_of_requests[]) {
+    int first_err = MPI_SUCCESS;
+    for (int i = 0; i < count; i++) {
+        int err = MPI_Start(&array_of_requests[i]);
+        if (err != MPI_SUCCESS && first_err == MPI_SUCCESS) first_err = err;
+    }
+    return first_err;
+}
 
 int MPI_Status_get_error(const MPI_Status *status, int *error) { if(error)*error=MPI_SUCCESS; return MPI_SUCCESS; }
 int MPI_Status_get_source(const MPI_Status *status, int *source) { if(source)*source=0; return MPI_SUCCESS; }
