@@ -280,6 +280,20 @@ static int allocate_p2p_id() {
 #define MAX_PERSIST_REQ 2048
 #define PERSIST_ID_OFFSET 100000 
 
+/* One side, send or receive, of a neighbourhood collective. Block i holds nbr_count(s, i)
+ * elements of type nbr_type(s, i) and starts nbr_offset(s, i) bytes into buf. The fields
+ * left NULL fall back to the fixed count and type; the offset then follows from the
+ * displacements in elements, or from i * count * extent. */
+struct nbr_side {
+    const void *buf;
+    MPI_Count count;
+    MPI_Datatype type;
+    const int *counts_i; const MPI_Count *counts_c;
+    const int *displs_i; const MPI_Aint *displs_c;
+    const MPI_Datatype *types; /* alltoallw: displs_c are in bytes */
+    int same_block;            /* allgather send side: every block is the whole buffer */
+};
+
 typedef struct {
     int active; int coll_type; int is_large_count; const void *sendbuf; void *recvbuf;
     MPI_Count sendcount; MPI_Count recvcount; MPI_Datatype sendtype; MPI_Datatype recvtype;
@@ -287,6 +301,7 @@ typedef struct {
     const int *sendcounts_i; const int *sdispls_i; const int *recvcounts_i; const int *rdispls_i;
     const MPI_Count *sendcounts_c; const MPI_Aint *sdispls_c; const MPI_Count *recvcounts_c; const MPI_Aint *rdispls_c;  
     MPI_Request p2p_req;
+    struct nbr_side nbr_send, nbr_recv; /* coll_type 7: a neighbourhood collective */
 } PersistReq;
 static PersistReq persist_queue[MAX_PERSIST_REQ];
 
@@ -1112,19 +1127,6 @@ int MPI_Mprobe(int source, int tag, MPI_Comm comm, MPI_Message *message, MPI_Sta
 int MPI_Mrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
 int MPI_Mrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
 
-/* One side, send or receive, of a neighbourhood collective. Block i holds nbr_count(s, i)
- * elements of type nbr_type(s, i) and starts nbr_offset(s, i) bytes into buf. The fields
- * left NULL fall back to the fixed count and type; the offset then follows from the
- * displacements in elements, or from i * count * extent. */
-struct nbr_side {
-    const void *buf;
-    MPI_Count count;
-    MPI_Datatype type;
-    const int *counts_i; const MPI_Count *counts_c;
-    const int *displs_i; const MPI_Aint *displs_c;
-    const MPI_Datatype *types; /* alltoallw: displs_c are in bytes */
-    int same_block;            /* allgather send side: every block is the whole buffer */
-};
 
 static MPI_Count nbr_count(const struct nbr_side *s, int i) {
     return s->counts_c ? s->counts_c[i] : s->counts_i ? s->counts_i[i] : s->count;
@@ -1167,14 +1169,31 @@ static int neighbor_exchange(MPI_Comm comm, const struct nbr_side *send, const s
     return MPI_SUCCESS;
 }
 
+/* Create a persistent neighbourhood collective: MPI_Start runs neighbor_exchange with the
+ * stored sides. Like the blocking call, it reads the caller's buffers and count, displacement
+ * and type arrays only then, so the caller must keep them until the request is freed. */
+static int neighbor_persist(MPI_Comm comm, const struct nbr_side *send, const struct nbr_side *recv, MPI_Request *request) {
+    if (!request) return MPI_ERR_REQUEST;
+    P_REQ_ALLOC(id, request);
+    if (!r) return MPI_ERR_INTERN;
+    r->coll_type = 7;
+    r->comm = comm;
+    r->nbr_send = *send;
+    r->nbr_recv = *recv;
+    return MPI_SUCCESS;
+}
+
 int MPI_Neighbor_allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Neighbor_allgather_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm); }
 int MPI_Neighbor_allgather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) {
     struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = recvcount, .type = recvtype};
     send.same_block = 1;
     return neighbor_exchange(comm, &send, &recv);
 }
-int MPI_Neighbor_allgather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=2; r->sendbuf=sendbuf; r->sendcount=sendcount; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcount=recvcount; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
-int MPI_Neighbor_allgather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Neighbor_allgather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return MPI_Neighbor_allgather_init_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm, info, request); }
+int MPI_Neighbor_allgather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype, .same_block = 1}, recv = {.buf = recvbuf, .count = recvcount, .type = recvtype};
+    return neighbor_persist(comm, &send, &recv, request);
+}
 
 int MPI_Neighbor_allgatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm) {
     struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
@@ -1188,16 +1207,25 @@ int MPI_Neighbor_allgatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Data
     recv.counts_c = recvcounts; recv.displs_c = displs;
     return neighbor_exchange(comm, &send, &recv);
 }
-int MPI_Neighbor_allgatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Neighbor_allgatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Neighbor_allgatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype, .same_block = 1}, recv = {.buf = recvbuf, .type = recvtype, .counts_i = recvcounts, .displs_i = displs};
+    return neighbor_persist(comm, &send, &recv, request);
+}
+int MPI_Neighbor_allgatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype, .same_block = 1}, recv = {.buf = recvbuf, .type = recvtype, .counts_c = recvcounts, .displs_c = displs};
+    return neighbor_persist(comm, &send, &recv, request);
+}
 
 int MPI_Neighbor_alltoall(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Neighbor_alltoall_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm); }
 int MPI_Neighbor_alltoall_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) {
     struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = recvcount, .type = recvtype};
     return neighbor_exchange(comm, &send, &recv);
 }
-int MPI_Neighbor_alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Neighbor_alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Neighbor_alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return MPI_Neighbor_alltoall_init_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm, info, request); }
+int MPI_Neighbor_alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .count = sendcount, .type = sendtype}, recv = {.buf = recvbuf, .count = recvcount, .type = recvtype};
+    return neighbor_persist(comm, &send, &recv, request);
+}
 
 int MPI_Neighbor_alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) {
     struct nbr_side send = {.buf = sendbuf, .count = 0, .type = sendtype}, recv = {.buf = recvbuf, .count = 0, .type = recvtype};
@@ -1211,8 +1239,14 @@ int MPI_Neighbor_alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], 
     recv.counts_c = recvcounts; recv.displs_c = rdispls;
     return neighbor_exchange(comm, &send, &recv);
 }
-int MPI_Neighbor_alltoallv_init(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=1; r->is_large_count=0; r->sendbuf=sendbuf; r->sendcounts_i=sendcounts; r->sdispls_i=sdispls; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcounts_i=recvcounts; r->rdispls_i=rdispls; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
-int MPI_Neighbor_alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id,request); if(r){ r->coll_type=1; r->is_large_count=1; r->sendbuf=sendbuf; r->sendcounts_c=sendcounts; r->sdispls_c=sdispls; r->sendtype=sendtype; r->recvbuf=recvbuf; r->recvcounts_c=recvcounts; r->rdispls_c=rdispls; r->recvtype=recvtype; r->comm=comm; } return MPI_SUCCESS; }
+int MPI_Neighbor_alltoallv_init(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .type = sendtype, .counts_i = sendcounts, .displs_i = sdispls}, recv = {.buf = recvbuf, .type = recvtype, .counts_i = recvcounts, .displs_i = rdispls};
+    return neighbor_persist(comm, &send, &recv, request);
+}
+int MPI_Neighbor_alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .type = sendtype, .counts_c = sendcounts, .displs_c = sdispls}, recv = {.buf = recvbuf, .type = recvtype, .counts_c = recvcounts, .displs_c = rdispls};
+    return neighbor_persist(comm, &send, &recv, request);
+}
 
 int MPI_Neighbor_alltoallw(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) {
     struct nbr_side send = {.buf = sendbuf, .count = 0, .type = MPI_BYTE}, recv = {.buf = recvbuf, .count = 0, .type = MPI_BYTE};
@@ -1226,8 +1260,14 @@ int MPI_Neighbor_alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], 
     recv.counts_c = recvcounts; recv.displs_c = rdispls; recv.types = recvtypes;
     return neighbor_exchange(comm, &send, &recv);
 }
-int MPI_Neighbor_alltoallw_init(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Neighbor_alltoallw_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Neighbor_alltoallw_init(const void *sendbuf, const int sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .type = MPI_BYTE, .counts_i = sendcounts, .displs_c = sdispls, .types = sendtypes}, recv = {.buf = recvbuf, .type = MPI_BYTE, .counts_i = recvcounts, .displs_c = rdispls, .types = recvtypes};
+    return neighbor_persist(comm, &send, &recv, request);
+}
+int MPI_Neighbor_alltoallw_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) {
+    struct nbr_side send = {.buf = sendbuf, .type = MPI_BYTE, .counts_c = sendcounts, .displs_c = sdispls, .types = sendtypes}, recv = {.buf = recvbuf, .type = MPI_BYTE, .counts_c = recvcounts, .displs_c = rdispls, .types = recvtypes};
+    return neighbor_persist(comm, &send, &recv, request);
+}
 
 int MPI_Op_commutative(MPI_Op op, int *commute) { if(commute)*commute=1; return MPI_SUCCESS; }
 int MPI_Op_create(MPI_User_function *user_fn, int commute, MPI_Op *op) { if(op)*op=(MPI_Op)(intptr_t)next_op_id++; return MPI_SUCCESS; }
@@ -1356,8 +1396,7 @@ int MPI_Start(MPI_Request *request) {
             PersistReq *r = &persist_queue[rid - PERSIST_ID_OFFSET];
             if(!r->active) return MPI_SUCCESS;
             switch(r->coll_type) {
-                case 1: if(r->is_large_count) err = MPI_Neighbor_alltoallv_c(r->sendbuf, r->sendcounts_c, r->sdispls_c, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Neighbor_alltoallv(r->sendbuf, r->sendcounts_i, r->sdispls_i, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
-                case 2: err = MPI_Neighbor_allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
+                case 7: err = neighbor_exchange(r->comm, &r->nbr_send, &r->nbr_recv); break;
                 case 3: err = MPI_Allgather(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcount, r->recvtype, r->comm); break;
                 case 4: if(r->is_large_count) err = MPI_Allgatherv_c(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_c, r->rdispls_c, r->recvtype, r->comm); else err = MPI_Allgatherv(r->sendbuf, r->sendcount, r->sendtype, r->recvbuf, r->recvcounts_i, r->rdispls_i, r->recvtype, r->comm); break;
                 case 5: err = MPI_Allreduce(r->sendbuf, r->recvbuf, r->sendcount, r->sendtype, r->op, r->comm); break;

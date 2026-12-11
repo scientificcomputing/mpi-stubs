@@ -10,6 +10,9 @@
  * addresses, which an optimizing compiler broke when the stub added them to a null
  * pointer.
  *
+ * The persistent forms (MPI_Neighbor_*_init) must move the same data each time
+ * MPI_Start runs, reading the buffers as they are at that moment.
+ *
  * Because the test sets MPI_ERRORS_RETURN on MPI_COMM_WORLD and needs only one
  * process, it runs against any MPI. */
 #include <limits.h>
@@ -249,6 +252,102 @@ static void test_dist_graph(void)
   MPI_Comm_free(&g);
 }
 
+/* Start a persistent request and wait for it. */
+static void start_and_wait(MPI_Request* req)
+{
+  CHECK(MPI_Start(req) == MPI_SUCCESS);
+  CHECK(MPI_Wait(req, MPI_STATUS_IGNORE) == MPI_SUCCESS);
+  CHECK(*req != MPI_REQUEST_NULL); /* a persistent request stays allocated */
+}
+
+static void test_persistent_cart(void)
+{
+  const int dims[2] = {1, 1}, periods[2] = {1, 0};
+  MPI_Comm cart;
+  CHECK(MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &cart) == MPI_SUCCESS);
+  MPI_Info info = MPI_INFO_NULL;
+
+  int send[4] = {10, 11, 12, 13}, recv[4] = {-1, -1, -1, -1};
+  MPI_Request req;
+  CHECK(MPI_Neighbor_alltoall_init(send, 1, MPI_INT, recv, 1, MPI_INT, cart, info, &req)
+        == MPI_SUCCESS);
+  CHECK(recv[0] == -1); /* the init call moves no data */
+  start_and_wait(&req);
+  CHECK(recv[0] == 11 && recv[1] == 10 && recv[2] == -1 && recv[3] == -1);
+  /* A second start sends the current contents of the send buffer. */
+  send[0] = 20;
+  send[1] = 21;
+  start_and_wait(&req);
+  CHECK(recv[0] == 21 && recv[1] == 20 && recv[2] == -1 && recv[3] == -1);
+  CHECK(MPI_Request_free(&req) == MPI_SUCCESS);
+  CHECK(req == MPI_REQUEST_NULL);
+
+  int one = 5, gathered[4] = {-1, -1, -1, -1};
+  CHECK(MPI_Neighbor_allgather_init(&one, 1, MPI_INT, gathered, 1, MPI_INT, cart, info, &req)
+        == MPI_SUCCESS);
+  start_and_wait(&req);
+  CHECK(gathered[0] == 5 && gathered[1] == 5 && gathered[2] == -1 && gathered[3] == -1);
+  MPI_Request_free(&req);
+
+  int gv[4] = {-1, -1, -1, -1};
+  const int gcounts[4] = {1, 1, 1, 1}, gdispls[4] = {3, 2, 1, 0};
+  CHECK(MPI_Neighbor_allgatherv_init(&one, 1, MPI_INT, gv, gcounts, gdispls, MPI_INT, cart, info,
+                                     &req)
+        == MPI_SUCCESS);
+  start_and_wait(&req);
+  /* Blocks 0 and 1 (the periodic dimension) land at elements 3 and 2. */
+  CHECK(gv[3] == 5 && gv[2] == 5 && gv[1] == -1 && gv[0] == -1);
+  MPI_Request_free(&req);
+  MPI_Comm_free(&cart);
+}
+
+static void test_persistent_dist_graph(void)
+{
+  const int zeros[2] = {0, 0};
+  MPI_Comm g;
+  CHECK(MPI_Dist_graph_create_adjacent(MPI_COMM_WORLD, 2, zeros, MPI_UNWEIGHTED, 2, zeros,
+                                       MPI_UNWEIGHTED, MPI_INFO_NULL, 0, &g) == MPI_SUCCESS);
+  MPI_Info info = MPI_INFO_NULL;
+
+  int send[2] = {20, 21}, recv[2] = {-1, -1};
+  const int counts[2] = {1, 1}, sdispls[2] = {1, 0}, rdispls[2] = {0, 1};
+  MPI_Request reqs[2];
+  CHECK(MPI_Neighbor_alltoallv_init(send, counts, sdispls, MPI_INT, recv, counts, rdispls, MPI_INT,
+                                    g, info, &reqs[0])
+        == MPI_SUCCESS);
+
+  int wrecv[2] = {-1, -1};
+  MPI_Aint saddr[2], raddr[2];
+  MPI_Get_address(&send[0], &saddr[0]);
+  MPI_Get_address(&send[1], &saddr[1]);
+  MPI_Get_address(&wrecv[0], &raddr[0]);
+  MPI_Get_address(&wrecv[1], &raddr[1]);
+  const MPI_Datatype types[2] = {MPI_INT, MPI_INT};
+  CHECK(MPI_Neighbor_alltoallw_init(MPI_BOTTOM, counts, saddr, types, MPI_BOTTOM, counts, raddr,
+                                    types, g, info, &reqs[1])
+        == MPI_SUCCESS);
+
+  CHECK(MPI_Startall(2, reqs) == MPI_SUCCESS);
+  CHECK(MPI_Waitall(2, reqs, MPI_STATUSES_IGNORE) == MPI_SUCCESS);
+  CHECK(recv[0] == 21 && recv[1] == 20);
+  CHECK(wrecv[0] == 20 && wrecv[1] == 21);
+  MPI_Request_free(&reqs[0]);
+  MPI_Request_free(&reqs[1]);
+
+  /* The large-count form. */
+  const MPI_Count ccounts[2] = {1, 1};
+  const MPI_Aint csdispls[2] = {1, 0}, crdispls[2] = {0, 1};
+  recv[0] = recv[1] = -1;
+  MPI_Request req;
+  CHECK(MPI_Neighbor_alltoallv_init_c(send, ccounts, csdispls, MPI_INT, recv, ccounts, crdispls,
+                                      MPI_INT, g, info, &req)
+        == MPI_SUCCESS);
+  start_and_wait(&req);
+  CHECK(recv[0] == 21 && recv[1] == 20);
+  MPI_Request_free(&req);
+  MPI_Comm_free(&g);
+}
+
 int main(int argc, char** argv)
 {
   MPI_Init(&argc, &argv);
@@ -262,6 +361,8 @@ int main(int argc, char** argv)
   test_cart();
   test_graph();
   test_dist_graph();
+  test_persistent_cart();
+  test_persistent_dist_graph();
 
   MPI_Finalize();
   printf("topology tests passed\n");
