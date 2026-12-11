@@ -120,10 +120,11 @@ void test_attribute_caching() {
     CHECK(flag == 1);
     CHECK(*(int*)val_ptr == 1);
 
-    // Test Custom Attribute Storage
-    int custom_key = 1001;
+    // Test Custom Attribute Storage. Only a keyval from MPI_Comm_create_keyval is valid.
+    int custom_key = MPI_KEYVAL_INVALID;
     long custom_data = 9999;
-    
+    CHECK_MPI(MPI_Comm_create_keyval(MPI_COMM_NULL_COPY_FN, MPI_COMM_NULL_DELETE_FN, &custom_key, NULL));
+
     CHECK_MPI(MPI_Comm_set_attr(MPI_COMM_WORLD, custom_key, (void*)&custom_data));
     CHECK_MPI(MPI_Comm_get_attr(MPI_COMM_WORLD, custom_key, &val_ptr, &flag));
     CHECK(flag == 1);
@@ -133,6 +134,8 @@ void test_attribute_caching() {
     CHECK_MPI(MPI_Comm_delete_attr(MPI_COMM_WORLD, custom_key));
     CHECK_MPI(MPI_Comm_get_attr(MPI_COMM_WORLD, custom_key, &val_ptr, &flag));
     CHECK(flag == 0); // Should be gone
+    CHECK_MPI(MPI_Comm_free_keyval(&custom_key));
+    CHECK(custom_key == MPI_KEYVAL_INVALID);
 
     printf("  [OK] Attribute Caching\n");
 }

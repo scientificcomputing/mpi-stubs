@@ -34,7 +34,6 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, MPI_Offset offset) 
 #define HANDLE_OFFSET 4096
 
 static int next_win_id = HANDLE_OFFSET;
-static int next_keyval = HANDLE_OFFSET;
 static int next_errhandler = HANDLE_OFFSET;
 static int next_op_id = HANDLE_OFFSET;
 static int next_group_id = HANDLE_OFFSET;
@@ -130,14 +129,6 @@ static void set_comm_topology(int cid, struct comm_topo *t) {
     topo_free(comm_topos[cid]);
     comm_topos[cid] = t;
 }
-
-#define MAX_COMM_ATTRS 2048
-static struct {
-    int comm;
-    int keyval;
-    void *attr_val;
-} comm_attrs[MAX_COMM_ATTRS];
-static int num_comm_attrs = 0;
 
 #define MAX_WINS 2048
 
@@ -339,7 +330,7 @@ static int no_hints_in_use(MPI_Info *info_used) {
  * kind of object and its handle. An object without an entry has its default name: the
  * name of the handle for a predefined object, and an empty string otherwise. Freeing an
  * object removes its entry, because the stub reuses communicator and datatype handles. */
-enum name_kind { NAME_COMM, NAME_TYPE, NAME_WIN };
+enum object_kind { OBJ_COMM, OBJ_TYPE, OBJ_WIN };
 struct object_name { int kind; intptr_t handle; char name[MPI_MAX_OBJECT_NAME]; };
 static struct object_name *object_names = NULL;
 static int num_object_names = 0, object_names_cap = 0;
@@ -423,6 +414,221 @@ static const char *predefined_type_name(MPI_Datatype type) {
     for (size_t i = 0; i < sizeof(predefined_type_names) / sizeof(predefined_type_names[0]); i++)
         if (predefined_type_names[i].type == type) return predefined_type_names[i].name;
     return NULL;
+}
+
+/* --- Attribute caching --- */
+/* Keyvals and attributes of communicators, datatypes and windows (MPI-5.0 Section 7.7).
+ * The user keyval k is entry k - KEYVAL_OFFSET of keyvals and belongs to one kind of
+ * object. A keyval that the user has freed stays valid while an attribute uses it,
+ * because the delete callback of that attribute must still run (Section 7.7.2). Its entry
+ * is reused once no attribute uses it. The keyvals below KEYVAL_OFFSET are predefined:
+ * the user can read them but not set, delete or free them.
+ *
+ * The attributes are kept in the order they were set, because MPI_Finalize deletes the
+ * attributes of MPI_COMM_SELF in the reverse order (Section 11.2.4). The callbacks may
+ * create keyvals and set or delete attributes, which can move both arrays, so no pointer
+ * into them is kept across a callback. */
+#define KEYVAL_OFFSET HANDLE_OFFSET
+enum copy_mode { COPY_NONE, COPY_VALUE, COPY_CALL };
+struct keyval {
+    int kind;    /* enum object_kind, or -1 for an unused entry */
+    int freed;   /* the user has freed the keyval */
+    int nattrs;  /* attributes that use the keyval */
+    enum copy_mode copy;
+    union {
+        MPI_Comm_copy_attr_function *comm;
+        MPI_Type_copy_attr_function *type;
+        MPI_Win_copy_attr_function *win;
+    } copy_fn;
+    union {
+        MPI_Comm_delete_attr_function *comm;
+        MPI_Type_delete_attr_function *type;
+        MPI_Win_delete_attr_function *win;
+    } delete_fn;
+    void *extra_state;
+};
+static struct keyval *keyvals = NULL;
+static int num_keyvals = 0, keyvals_cap = 0;
+
+struct attribute { int kind; intptr_t handle; int keyval; void *value; };
+static struct attribute *attrs = NULL;
+static int num_attrs = 0, attrs_cap = 0;
+
+/* Grow *array, which holds *cap elements of the given size, to hold at least need. */
+static int grow_array(void **array, int *cap, int need, size_t size) {
+    if (need <= *cap) return MPI_SUCCESS;
+    int n = *cap ? 2 * *cap : 16;
+    while (n < need) n *= 2;
+    void *p = realloc(*array, (size_t)n * size);
+    if (!p) return MPI_ERR_NO_MEM;
+    *array = p;
+    *cap = n;
+    return MPI_SUCCESS;
+}
+
+/* Create a keyval of the given kind with no callbacks, store it in *keyval and return its
+ * entry, or return NULL if memory runs out. */
+static struct keyval *keyval_create(int kind, int *keyval, void *extra_state) {
+    int i = 0;
+    while (i < num_keyvals && keyvals[i].kind != -1) i++;
+    if (i == num_keyvals) {
+        if (grow_array((void **)&keyvals, &keyvals_cap, num_keyvals + 1, sizeof(*keyvals)) != MPI_SUCCESS) return NULL;
+        num_keyvals++;
+    }
+    struct keyval *kv = &keyvals[i];
+    memset(kv, 0, sizeof(*kv));
+    kv->kind = kind;
+    kv->extra_state = extra_state;
+    *keyval = KEYVAL_OFFSET + i;
+    return kv;
+}
+
+/* Return the entry of a user keyval of the given kind, or NULL if keyval is not one. */
+static struct keyval *keyval_lookup(int kind, int keyval) {
+    int i = keyval - KEYVAL_OFFSET;
+    if (i < 0 || i >= num_keyvals || keyvals[i].kind != kind) return NULL;
+    return &keyvals[i];
+}
+
+static int keyval_free(int kind, int *keyval) {
+    if (!keyval) return MPI_ERR_ARG;
+    struct keyval *kv = keyval_lookup(kind, *keyval);
+    if (!kv || kv->freed) return MPI_ERR_KEYVAL;
+    kv->freed = 1;
+    if (kv->nattrs == 0) kv->kind = -1;
+    *keyval = MPI_KEYVAL_INVALID;
+    return MPI_SUCCESS;
+}
+
+static int find_attr(int kind, intptr_t handle, int keyval) {
+    for (int i = 0; i < num_attrs; i++)
+        if (attrs[i].kind == kind && attrs[i].handle == handle && attrs[i].keyval == keyval) return i;
+    return -1;
+}
+
+/* Append an attribute. The caller has counted it in the nattrs of its keyval. */
+static int append_attr(int kind, intptr_t handle, int keyval, void *value) {
+    int err = grow_array((void **)&attrs, &attrs_cap, num_attrs + 1, sizeof(*attrs));
+    if (err != MPI_SUCCESS) return err;
+    attrs[num_attrs++] = (struct attribute){ kind, handle, keyval, value };
+    return MPI_SUCCESS;
+}
+
+/* Remove attribute i without its delete callback, and release its keyval. */
+static void remove_attr(int i) {
+    struct keyval *kv = &keyvals[attrs[i].keyval - KEYVAL_OFFSET];
+    memmove(&attrs[i], &attrs[i + 1], (size_t)(num_attrs - i - 1) * sizeof(*attrs));
+    num_attrs--;
+    if (--kv->nattrs == 0 && kv->freed) kv->kind = -1;
+}
+
+static int call_copy_fn(int kind, intptr_t handle, int keyval, void *value, void **new_value, int *flag) {
+    const struct keyval *kv = &keyvals[keyval - KEYVAL_OFFSET];
+    *flag = 0;
+    if (kv->copy == COPY_NONE) return MPI_SUCCESS;
+    if (kv->copy == COPY_VALUE) { *new_value = value; *flag = 1; return MPI_SUCCESS; }
+    switch (kind) {
+    case OBJ_COMM: return kv->copy_fn.comm((MPI_Comm)handle, keyval, kv->extra_state, value, new_value, flag);
+    case OBJ_TYPE: return kv->copy_fn.type((MPI_Datatype)handle, keyval, kv->extra_state, value, new_value, flag);
+    default:       return kv->copy_fn.win((MPI_Win)handle, keyval, kv->extra_state, value, new_value, flag);
+    }
+}
+
+static int call_delete_fn(int kind, intptr_t handle, int keyval, void *value) {
+    const struct keyval *kv = &keyvals[keyval - KEYVAL_OFFSET];
+    switch (kind) {
+    case OBJ_COMM: return kv->delete_fn.comm ? kv->delete_fn.comm((MPI_Comm)handle, keyval, value, kv->extra_state) : MPI_SUCCESS;
+    case OBJ_TYPE: return kv->delete_fn.type ? kv->delete_fn.type((MPI_Datatype)handle, keyval, value, kv->extra_state) : MPI_SUCCESS;
+    default:       return kv->delete_fn.win ? kv->delete_fn.win((MPI_Win)handle, keyval, value, kv->extra_state) : MPI_SUCCESS;
+    }
+}
+
+/* Delete an attribute with its delete callback. If the callback fails, the attribute
+ * stays and the error of the callback is returned. */
+static int attr_delete(int kind, intptr_t handle, int keyval) {
+    int i = find_attr(kind, handle, keyval);
+    if (i < 0) return MPI_SUCCESS;
+    int err = call_delete_fn(kind, handle, keyval, attrs[i].value);
+    if (err != MPI_SUCCESS) return err;
+    if ((i = find_attr(kind, handle, keyval)) >= 0) remove_attr(i);
+    return MPI_SUCCESS;
+}
+
+/* Store an attribute. A value that is already set is first deleted as by
+ * MPI_*_delete_attr, so its delete callback runs. */
+static int attr_set(int kind, intptr_t handle, int keyval, void *value) {
+    if (!keyval_lookup(kind, keyval)) return MPI_ERR_KEYVAL;
+    /* Count the new attribute first, so that deleting the old value does not release
+     * the keyval. */
+    keyvals[keyval - KEYVAL_OFFSET].nattrs++;
+    int err = attr_delete(kind, handle, keyval);
+    if (err == MPI_SUCCESS) err = append_attr(kind, handle, keyval, value);
+    if (err != MPI_SUCCESS) {
+        struct keyval *kv = &keyvals[keyval - KEYVAL_OFFSET];
+        if (--kv->nattrs == 0 && kv->freed) kv->kind = -1;
+    }
+    return err;
+}
+
+static int attr_get(int kind, intptr_t handle, int keyval, void *attribute_val, int *flag) {
+    if (!keyval_lookup(kind, keyval)) return MPI_ERR_KEYVAL;
+    if (!attribute_val || !flag) return MPI_ERR_ARG;
+    int i = find_attr(kind, handle, keyval);
+    *flag = i >= 0;
+    if (i >= 0) *(void **)attribute_val = attrs[i].value;
+    return MPI_SUCCESS;
+}
+
+/* Delete every attribute of an object with its delete callback, the most recently set
+ * first. Stop at the first callback that fails and return its error; the attributes not
+ * yet deleted stay. */
+static int attr_delete_all(int kind, intptr_t handle) {
+    for (;;) {
+        int i = num_attrs - 1;
+        while (i >= 0 && !(attrs[i].kind == kind && attrs[i].handle == handle)) i--;
+        if (i < 0) return MPI_SUCCESS;
+        int err = attr_delete(kind, handle, attrs[i].keyval);
+        if (err != MPI_SUCCESS) return err;
+    }
+}
+
+/* Remove every attribute of an object without the delete callbacks. */
+static void attr_drop_all(int kind, intptr_t handle) {
+    for (int i = num_attrs - 1; i >= 0; i--)
+        if (attrs[i].kind == kind && attrs[i].handle == handle) remove_attr(i);
+}
+
+/* Give newhandle the attributes of oldhandle that the copy callbacks copy, in the order
+ * they were set (MPI_Comm_dup and MPI_Type_dup). If a callback fails, the copies made so
+ * far are deleted with their delete callbacks and the error of the callback is returned. */
+static int attr_copy_all(int kind, intptr_t oldhandle, intptr_t newhandle) {
+    int n = 0;
+    for (int i = 0; i < num_attrs; i++) n += attrs[i].kind == kind && attrs[i].handle == oldhandle;
+    if (n == 0) return MPI_SUCCESS;
+    /* The callbacks may change the attributes, so take the list of keyvals first. */
+    int *keys = (int *)malloc((size_t)n * sizeof(int));
+    if (!keys) return MPI_ERR_NO_MEM;
+    for (int i = 0, k = 0; i < num_attrs; i++)
+        if (attrs[i].kind == kind && attrs[i].handle == oldhandle) keys[k++] = attrs[i].keyval;
+    int err = MPI_SUCCESS;
+    for (int k = 0; k < n && err == MPI_SUCCESS; k++) {
+        int i = find_attr(kind, oldhandle, keys[k]);
+        if (i < 0) continue;
+        void *new_value = NULL;
+        int flag = 0;
+        err = call_copy_fn(kind, oldhandle, keys[k], attrs[i].value, &new_value, &flag);
+        if (err == MPI_SUCCESS && flag) {
+            keyvals[keys[k] - KEYVAL_OFFSET].nattrs++;
+            if ((err = append_attr(kind, newhandle, keys[k], new_value)) != MPI_SUCCESS)
+                keyvals[keys[k] - KEYVAL_OFFSET].nattrs--;
+        }
+    }
+    free(keys);
+    if (err != MPI_SUCCESS) {
+        attr_delete_all(kind, newhandle);
+        attr_drop_all(kind, newhandle);
+    }
+    return err;
 }
 
 /* --- Data Types --- */
@@ -567,10 +773,6 @@ static void match_p2p(int rid) {
     }
 }
 
-/* --- Attribute Keyval Registry --- */
-#define MAX_KEYVALS 65536
-static struct { MPI_Comm_copy_attr_function *copy_fn; MPI_Comm_delete_attr_function *delete_fn; void *extra_state; } keyval_registry[MAX_KEYVALS];
-
 static void set_status_count(MPI_Status *status, MPI_Count count_in_bytes) {
     if (status && status != MPI_STATUS_IGNORE) {
         safe_memcpy(&status->MPI_internal[0], &count_in_bytes, sizeof(MPI_Count));
@@ -616,10 +818,6 @@ static MPI_Offset file_views[MAX_FD] = {0};
 static size_t file_etypes[MAX_FD] = {0};
 static MPI_Aint file_view_lbs[MAX_FD] = {0};
 static MPI_Aint file_view_true_lbs[MAX_FD] = {0};
-
-static void duplicate_comm_attributes(int old_cid, int new_cid, MPI_Comm oldcomm, MPI_Comm newcomm) {
-    extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++) { if(comm_attrs[i].comm==old_cid) { int kv=comm_attrs[i].keyval; if(kv<MAX_KEYVALS&&keyval_registry[kv].copy_fn) { void* new_attr_val=NULL; int flag=0; if(keyval_registry[kv].copy_fn==MPI_COMM_DUP_FN){ new_attr_val=comm_attrs[i].attr_val; flag=1; }else if(keyval_registry[kv].copy_fn!=MPI_COMM_NULL_COPY_FN){ keyval_registry[kv].copy_fn(oldcomm,kv,keyval_registry[kv].extra_state,comm_attrs[i].attr_val,&new_attr_val,&flag); } if(flag) MPI_Comm_set_attr(newcomm,kv,new_attr_val); } } }
-}
 
 /* =========================================================================
  * Implementation of MPI_ Functions
@@ -819,8 +1017,21 @@ int MPI_Comm_create(MPI_Comm comm, MPI_Group group, MPI_Comm *newcomm) { if(newc
 int MPI_Comm_create_errhandler(MPI_Comm_errhandler_function *comm_errhandler_fn, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=(MPI_Errhandler)(intptr_t)next_errhandler++; return MPI_SUCCESS; }
 int MPI_Comm_create_from_group(MPI_Group group, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
 int MPI_Comm_create_group(MPI_Comm comm, MPI_Group group, int tag, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Comm_create_keyval(MPI_Comm_copy_attr_function *comm_copy_attr_fn, MPI_Comm_delete_attr_function *comm_delete_attr_fn, int *comm_keyval, void *extra_state) { if(comm_keyval) { *comm_keyval=next_keyval++; if(*comm_keyval>=HANDLE_OFFSET&&*comm_keyval<MAX_KEYVALS){ keyval_registry[*comm_keyval].copy_fn=comm_copy_attr_fn; keyval_registry[*comm_keyval].delete_fn=comm_delete_attr_fn; keyval_registry[*comm_keyval].extra_state=extra_state; } } return MPI_SUCCESS; }
-int MPI_Comm_delete_attr(MPI_Comm comm, int comm_keyval) { int c=(int)(intptr_t)comm; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ if(comm_keyval<MAX_KEYVALS&&keyval_registry[comm_keyval].delete_fn&&keyval_registry[comm_keyval].delete_fn!=MPI_COMM_NULL_DELETE_FN) keyval_registry[comm_keyval].delete_fn(comm,comm_keyval,comm_attrs[i].attr_val,keyval_registry[comm_keyval].extra_state); comm_attrs[i].comm=0; return MPI_SUCCESS; } } return MPI_SUCCESS; }
+int MPI_Comm_create_keyval(MPI_Comm_copy_attr_function *comm_copy_attr_fn, MPI_Comm_delete_attr_function *comm_delete_attr_fn, int *comm_keyval, void *extra_state) {
+    if (!comm_keyval) return MPI_ERR_ARG;
+    struct keyval *kv = keyval_create(OBJ_COMM, comm_keyval, extra_state);
+    if (!kv) return MPI_ERR_NO_MEM;
+    kv->copy = comm_copy_attr_fn == MPI_COMM_NULL_COPY_FN ? COPY_NONE
+             : comm_copy_attr_fn == MPI_COMM_DUP_FN       ? COPY_VALUE : COPY_CALL;
+    kv->copy_fn.comm = comm_copy_attr_fn;
+    kv->delete_fn.comm = comm_delete_attr_fn;
+    return MPI_SUCCESS;
+}
+int MPI_Comm_delete_attr(MPI_Comm comm, int comm_keyval) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    if (!keyval_lookup(OBJ_COMM, comm_keyval)) return MPI_ERR_KEYVAL;
+    return attr_delete(OBJ_COMM, (intptr_t)comm, comm_keyval);
+}
 int MPI_Comm_detach_buffer(MPI_Comm comm, void *buffer_addr, int *size) { if(size)*size=0; return MPI_SUCCESS; }
 int MPI_Comm_detach_buffer_c(MPI_Comm comm, void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
 int MPI_Comm_disconnect(MPI_Comm *comm) { if(comm)*comm=MPI_COMM_NULL; return MPI_SUCCESS; }
@@ -835,9 +1046,13 @@ int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
     if (new_cid < 0) { topo_free(copy); return MPI_ERR_INTERN; }
     *newcomm = (MPI_Comm)(intptr_t)new_cid;
     set_comm_topology(new_cid, copy);
-    int c = (int)(intptr_t)comm;
-    duplicate_comm_attributes(c, new_cid, comm, *newcomm);
-    return MPI_SUCCESS;
+    int err = attr_copy_all(OBJ_COMM, (intptr_t)comm, (intptr_t)*newcomm);
+    if (err != MPI_SUCCESS) {
+        comm_active[new_cid] = 0;
+        set_comm_topology(new_cid, NULL);
+        *newcomm = MPI_COMM_NULL;
+    }
+    return err;
 }
 int MPI_Comm_dup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm) { return MPI_Comm_dup(comm, newcomm); }
 int MPI_Comm_flush_buffer(MPI_Comm comm) { return MPI_SUCCESS; }
@@ -845,29 +1060,37 @@ int MPI_Comm_free(MPI_Comm *comm) {
     if (!comm || *comm == MPI_COMM_NULL) return MPI_SUCCESS;
     int c = (int)(intptr_t)*comm;
     /* The attribute delete callbacks run first, because the communicator, including its
-     * topology, must stay valid inside them. */
-    for (int i = 0; i < MAX_COMM_ATTRS; i++) {
-        if (comm_attrs[i].comm != c) continue;
-        int kv = comm_attrs[i].keyval;
-        void *val = comm_attrs[i].attr_val;
-        comm_attrs[i].comm = 0;
-        if (kv < MAX_KEYVALS && keyval_registry[kv].delete_fn && keyval_registry[kv].delete_fn != MPI_COMM_NULL_DELETE_FN)
-            keyval_registry[kv].delete_fn(*comm, kv, val, keyval_registry[kv].extra_state);
-    }
+     * topology, must stay valid inside them. If one fails, the communicator is not freed. */
+    int err = attr_delete_all(OBJ_COMM, (intptr_t)*comm);
+    if (err != MPI_SUCCESS) return err;
     if (c >= 0 && c < MAX_COMM_IDS) { comm_active[c] = 0; set_comm_topology(c, NULL); }
-    drop_object_name(NAME_COMM, (intptr_t)*comm);
+    drop_object_name(OBJ_COMM, (intptr_t)*comm);
     *comm = MPI_COMM_NULL;
     return MPI_SUCCESS;
 }
-int MPI_Comm_free_keyval(int *comm_keyval) { if(comm_keyval)*comm_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
-int MPI_Comm_get_attr(MPI_Comm comm, int comm_keyval, void *attribute_val, int *flag) { static int tag_ub=32767, host=MPI_PROC_NULL, io=MPI_ANY_SOURCE, wtime_is_global=1; if(comm_keyval==MPI_TAG_UB){ *(void**)attribute_val=&tag_ub; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_HOST){ *(void**)attribute_val=&host; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_IO){ *(void**)attribute_val=&io; *flag=1; return MPI_SUCCESS; } if(comm_keyval==MPI_WTIME_IS_GLOBAL){ *(void**)attribute_val=&wtime_is_global; *flag=1; return MPI_SUCCESS; } int c=(int)(intptr_t)comm; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ *(void**)attribute_val=comm_attrs[i].attr_val; *flag=1; return MPI_SUCCESS; } } *flag=0; return MPI_SUCCESS; }
+int MPI_Comm_free_keyval(int *comm_keyval) { return keyval_free(OBJ_COMM, comm_keyval); }
+int MPI_Comm_get_attr(MPI_Comm comm, int comm_keyval, void *attribute_val, int *flag) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    if (!attribute_val || !flag) return MPI_ERR_ARG;
+    /* The predefined attributes of Section 9.1.2, and the deprecated MPI_HOST. MPI_APPNUM
+     * and MPI_UNIVERSE_SIZE (Section 11.10) are optional and not set. MPI_LASTUSEDCODE
+     * (Section 9.5) is not set yet. */
+    static int tag_ub = 32767, host = MPI_PROC_NULL, io = MPI_ANY_SOURCE, wtime_is_global = 1;
+    int *predefined = comm_keyval == MPI_TAG_UB          ? &tag_ub
+                    : comm_keyval == MPI_HOST            ? &host
+                    : comm_keyval == MPI_IO              ? &io
+                    : comm_keyval == MPI_WTIME_IS_GLOBAL ? &wtime_is_global : NULL;
+    if (predefined) { *(void **)attribute_val = predefined; *flag = 1; return MPI_SUCCESS; }
+    if (comm_keyval == MPI_APPNUM || comm_keyval == MPI_LASTUSEDCODE || comm_keyval == MPI_UNIVERSE_SIZE) { *flag = 0; return MPI_SUCCESS; }
+    return attr_get(OBJ_COMM, (intptr_t)comm, comm_keyval, attribute_val, flag);
+}
 int MPI_Comm_get_errhandler(MPI_Comm comm, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
 int MPI_Comm_get_info(MPI_Comm comm, MPI_Info *info_used) { return comm == MPI_COMM_NULL ? MPI_ERR_COMM : no_hints_in_use(info_used); }
 int MPI_Comm_get_name(MPI_Comm comm, char *comm_name, int *resultlen) {
     const char *default_name = comm == MPI_COMM_WORLD ? "MPI_COMM_WORLD"
                              : comm == MPI_COMM_SELF  ? "MPI_COMM_SELF"
                              : comm == MPI_COMM_NULL  ? "MPI_COMM_NULL" : "";
-    return get_object_name(NAME_COMM, (intptr_t)comm, default_name, comm_name, resultlen);
+    return get_object_name(OBJ_COMM, (intptr_t)comm, default_name, comm_name, resultlen);
 }
 int MPI_Comm_get_parent(MPI_Comm *parent) { if(parent)*parent=MPI_COMM_NULL; return MPI_SUCCESS; }
 int MPI_Comm_group(MPI_Comm comm, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
@@ -878,12 +1101,14 @@ int MPI_Comm_join(int fd, MPI_Comm *intercomm) { if(intercomm)*intercomm=(MPI_Co
 int MPI_Comm_rank(MPI_Comm comm, int *rank) { if(rank)*rank=0; return MPI_SUCCESS; }
 int MPI_Comm_remote_group(MPI_Comm comm, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Comm_remote_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI_SUCCESS; }
-int MPI_Comm_set_attr(MPI_Comm comm, int comm_keyval, void *attribute_val) { int c=(int)(intptr_t)comm; int free_slot=-1; extern int num_comm_attrs; for(int i=0;i<num_comm_attrs;i++){ if(comm_attrs[i].comm==c&&comm_attrs[i].keyval==comm_keyval){ comm_attrs[i].attr_val=attribute_val; return MPI_SUCCESS; } if(comm_attrs[i].comm==0&&free_slot==-1) free_slot=i; } if(free_slot!=-1){ comm_attrs[free_slot].comm=c; comm_attrs[free_slot].keyval=comm_keyval; comm_attrs[free_slot].attr_val=attribute_val; }else if(num_comm_attrs<MAX_COMM_ATTRS){ comm_attrs[num_comm_attrs].comm=c; comm_attrs[num_comm_attrs].keyval=comm_keyval; comm_attrs[num_comm_attrs].attr_val=attribute_val; num_comm_attrs++; } return MPI_SUCCESS; }
+int MPI_Comm_set_attr(MPI_Comm comm, int comm_keyval, void *attribute_val) {
+    return comm == MPI_COMM_NULL ? MPI_ERR_COMM : attr_set(OBJ_COMM, (intptr_t)comm, comm_keyval, attribute_val);
+}
 int MPI_Comm_set_errhandler(MPI_Comm comm, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
 int MPI_Comm_set_info(MPI_Comm comm, MPI_Info info) { return MPI_SUCCESS; }
 int MPI_Comm_set_name(MPI_Comm comm, const char *comm_name) {
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
-    return set_object_name(NAME_COMM, (intptr_t)comm, comm_name);
+    return set_object_name(OBJ_COMM, (intptr_t)comm, comm_name);
 }
 int MPI_Comm_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI_SUCCESS; }
 /* The stub has one process and no process manager, so it cannot start processes. Spawning
@@ -1217,7 +1442,14 @@ int MPI_File_write_ordered_end(MPI_File fh, const void *buf, MPI_Status *status)
 int MPI_File_write_shared(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
 int MPI_File_write_shared_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
 
-int MPI_Finalize(void) { mpi_is_finalized = 1; return MPI_SUCCESS; }
+int MPI_Finalize(void) {
+    /* MPI-5.0 Section 11.2.4: MPI_Finalize first frees the attributes of MPI_COMM_SELF, in
+     * the reverse order in which they were set, while MPI_Finalized still returns false. */
+    int err = attr_delete_all(OBJ_COMM, (intptr_t)MPI_COMM_SELF);
+    if (err != MPI_SUCCESS) return err;
+    mpi_is_finalized = 1;
+    return MPI_SUCCESS;
+}
 int MPI_Finalized(int *flag) { if(flag)*flag=mpi_is_finalized; return MPI_SUCCESS; }
 int MPI_Free_mem(void *base) { free(base); return MPI_SUCCESS; }
 
@@ -1551,8 +1783,8 @@ int MPI_Isendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, i
 int MPI_Issend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Isend(buf,count,datatype,dest,tag,comm,request); }
 int MPI_Issend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Isend_c(buf,count,datatype,dest,tag,comm,request); }
 
-int MPI_Keyval_create(MPI_Copy_function *copy_fn, MPI_Delete_function *delete_fn, int *keyval, void *extra_state) { if(keyval)*keyval=next_keyval++; return MPI_SUCCESS; }
-int MPI_Keyval_free(int *keyval) { if(keyval)*keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
+int MPI_Keyval_create(MPI_Copy_function *copy_fn, MPI_Delete_function *delete_fn, int *keyval, void *extra_state) { return MPI_Comm_create_keyval(copy_fn, delete_fn, keyval, extra_state); }
+int MPI_Keyval_free(int *keyval) { return MPI_Comm_free_keyval(keyval); }
 int MPI_Lookup_name(const char *service_name, MPI_Info info, char *port_name) { return MPI_SUCCESS; }
 int MPI_Mprobe(int source, int tag, MPI_Comm comm, MPI_Message *message, MPI_Status *status) { if(message)*message=MPI_MESSAGE_NULL; return MPI_SUCCESS; }
 int MPI_Mrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message, MPI_Status *status) { return MPI_SUCCESS; }
@@ -1899,18 +2131,58 @@ int MPI_Type_create_hvector(int count, int blocklength, MPI_Aint stride, MPI_Dat
 int MPI_Type_create_hvector_c(MPI_Count count, MPI_Count blocklength, MPI_Count stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); custom_type_extents[id]=(count>0&&blocklength>0)?(stride*(count-1)+blocklength*get_type_extent(oldtype)):0; } } return MPI_SUCCESS; }
 int MPI_Type_create_indexed_block(int count, int blocklength, const int array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ if(blocklength==0||count==0){ custom_type_sizes[id]=0; custom_type_lbs[id]=0; custom_type_extents[id]=0; custom_type_true_lbs[id]=0; return MPI_SUCCESS; } custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blocklength*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
 int MPI_Type_create_indexed_block_c(MPI_Count count, MPI_Count blocklength, const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ if(blocklength==0||count==0){ custom_type_sizes[id]=0; custom_type_lbs[id]=0; custom_type_extents[id]=0; custom_type_true_lbs[id]=0; return MPI_SUCCESS; } custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blocklength*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_create_keyval(MPI_Type_copy_attr_function *type_copy_attr_fn, MPI_Type_delete_attr_function *type_delete_attr_fn, int *type_keyval, void *extra_state) { if(type_keyval)*type_keyval=next_keyval++; return MPI_SUCCESS; }
+int MPI_Type_create_keyval(MPI_Type_copy_attr_function *type_copy_attr_fn, MPI_Type_delete_attr_function *type_delete_attr_fn, int *type_keyval, void *extra_state) {
+    if (!type_keyval) return MPI_ERR_ARG;
+    struct keyval *kv = keyval_create(OBJ_TYPE, type_keyval, extra_state);
+    if (!kv) return MPI_ERR_NO_MEM;
+    kv->copy = type_copy_attr_fn == MPI_TYPE_NULL_COPY_FN ? COPY_NONE
+             : type_copy_attr_fn == MPI_TYPE_DUP_FN       ? COPY_VALUE : COPY_CALL;
+    kv->copy_fn.type = type_copy_attr_fn;
+    kv->delete_fn.type = type_delete_attr_fn;
+    return MPI_SUCCESS;
+}
 int MPI_Type_create_resized(MPI_Datatype oldtype, MPI_Aint lb, MPI_Aint extent, MPI_Datatype *newtype) { return MPI_Type_create_resized_c(oldtype,lb,extent,newtype); }
 int MPI_Type_create_resized_c(MPI_Datatype oldtype, MPI_Count lb, MPI_Count extent, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=get_type_size(oldtype); custom_type_lbs[id]=lb; custom_type_extents[id]=extent; custom_type_true_lbs[id]=get_type_true_lb(oldtype); } } return MPI_SUCCESS; }
 int MPI_Type_create_struct(int count, const int array_of_blocklengths[], const MPI_Aint array_of_displacements[], const MPI_Datatype array_of_types[], MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Aint min_lb=0,max_ub=0,min_tlb=0; int has_l=0,has_u=0,has_t=0; MPI_Count packed=0; for(int i=0;i<count;i++){ int tid=(int)(intptr_t)array_of_types[i]; MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; if(tid==516){ min_lb=disp; has_l=1; }else if(tid==517){ max_ub=disp; has_u=1; }else{ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; MPI_Aint lb=disp+get_type_lb(array_of_types[i]); MPI_Aint ub=disp+blen*get_type_extent(array_of_types[i]); MPI_Aint tlb=disp+get_type_true_lb(array_of_types[i]); if(!has_u||ub>max_ub){ max_ub=ub; has_u=1; } if(!has_l||lb<min_lb){ min_lb=lb; has_l=1; } if(!has_t||tlb<min_tlb){ min_tlb=tlb; has_t=1; } packed+=blen*get_type_size(array_of_types[i]); } } custom_type_lbs[id]=has_l?min_lb:(has_t?min_tlb:0); custom_type_extents[id]=(has_u||has_l)?(max_ub-min_lb):packed; custom_type_sizes[id]=packed; custom_type_true_lbs[id]=has_t?min_tlb:0; } } return MPI_SUCCESS; }
 int MPI_Type_create_struct_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], const MPI_Datatype array_of_types[], MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Aint min_lb=0,max_ub=0,min_tlb=0; int has_l=0,has_u=0,has_t=0; MPI_Count packed=0; for(int i=0;i<count;i++){ int tid=(int)(intptr_t)array_of_types[i]; MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; if(tid==516){ min_lb=disp; has_l=1; }else if(tid==517){ max_ub=disp; has_u=1; }else{ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; MPI_Aint lb=disp+get_type_lb(array_of_types[i]); MPI_Aint ub=disp+blen*get_type_extent(array_of_types[i]); MPI_Aint tlb=disp+get_type_true_lb(array_of_types[i]); if(!has_u||ub>max_ub){ max_ub=ub; has_u=1; } if(!has_l||lb<min_lb){ min_lb=lb; has_l=1; } if(!has_t||tlb<min_tlb){ min_tlb=tlb; has_t=1; } packed+=blen*get_type_size(array_of_types[i]); } } custom_type_lbs[id]=has_l?min_lb:(has_t?min_tlb:0); custom_type_extents[id]=(has_u||has_l)?(max_ub-min_lb):packed; custom_type_sizes[id]=packed; custom_type_true_lbs[id]=has_t?min_tlb:0; } } return MPI_SUCCESS; }
 int MPI_Type_create_subarray(int ndims, const int array_of_sizes[], const int array_of_subsizes[], const int array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total_sub=1,total=1,start_off=0,mult=1; if(order==MPI_ORDER_C){ for(int i=ndims-1;i>=0;i--){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; }else{ for(int i=0;i<ndims;i++){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; } custom_type_sizes[id]=total_sub*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype)+start_off*get_type_extent(oldtype); } } return MPI_SUCCESS; }
 int MPI_Type_create_subarray_c(int ndims, const MPI_Count array_of_sizes[], const MPI_Count array_of_subsizes[], const MPI_Count array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total_sub=1,total=1,start_off=0,mult=1; if(order==MPI_ORDER_C){ for(int i=ndims-1;i>=0;i--){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; }else{ for(int i=0;i<ndims;i++){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; } custom_type_sizes[id]=total_sub*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype)+start_off*get_type_extent(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_delete_attr(MPI_Datatype datatype, int type_keyval) { return MPI_SUCCESS; }
-int MPI_Type_dup(MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=get_type_size(oldtype); custom_type_extents[id]=get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_free(MPI_Datatype *datatype) { if(datatype&&*datatype!=MPI_DATATYPE_NULL){ int id=(int)(intptr_t)*datatype; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES)type_active[id]=0; drop_object_name(NAME_TYPE, (intptr_t)*datatype); *datatype=MPI_DATATYPE_NULL; } return MPI_SUCCESS; }
-int MPI_Type_free_keyval(int *type_keyval) { if(type_keyval)*type_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
-int MPI_Type_get_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
+int MPI_Type_delete_attr(MPI_Datatype datatype, int type_keyval) {
+    if (datatype == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
+    if (!keyval_lookup(OBJ_TYPE, type_keyval)) return MPI_ERR_KEYVAL;
+    return attr_delete(OBJ_TYPE, (intptr_t)datatype, type_keyval);
+}
+int MPI_Type_dup(MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    if (!newtype) return MPI_SUCCESS;
+    int id = allocate_type_id();
+    *newtype = (MPI_Datatype)(intptr_t)id;
+    if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) {
+        custom_type_sizes[id] = get_type_size(oldtype);
+        custom_type_extents[id] = get_type_extent(oldtype);
+        custom_type_lbs[id] = get_type_lb(oldtype);
+    }
+    int err = attr_copy_all(OBJ_TYPE, (intptr_t)oldtype, (intptr_t)*newtype);
+    if (err != MPI_SUCCESS) {
+        if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) type_active[id] = 0;
+        *newtype = MPI_DATATYPE_NULL;
+    }
+    return err;
+}
+int MPI_Type_free(MPI_Datatype *datatype) {
+    if (!datatype || *datatype == MPI_DATATYPE_NULL) return MPI_SUCCESS;
+    /* If a delete callback fails, the datatype is not freed. */
+    int err = attr_delete_all(OBJ_TYPE, (intptr_t)*datatype);
+    if (err != MPI_SUCCESS) return err;
+    int id = (int)(intptr_t)*datatype;
+    if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) type_active[id] = 0;
+    drop_object_name(OBJ_TYPE, (intptr_t)*datatype);
+    *datatype = MPI_DATATYPE_NULL;
+    return MPI_SUCCESS;
+}
+int MPI_Type_free_keyval(int *type_keyval) { return keyval_free(OBJ_TYPE, type_keyval); }
+int MPI_Type_get_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val, int *flag) {
+    return datatype == MPI_DATATYPE_NULL ? MPI_ERR_TYPE : attr_get(OBJ_TYPE, (intptr_t)datatype, type_keyval, attribute_val, flag);
+}
 int MPI_Type_get_contents(MPI_Datatype datatype, int max_integers, int max_addresses, int max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Datatype array_of_datatypes[]) { return MPI_SUCCESS; }
 int MPI_Type_get_contents_c(MPI_Datatype datatype, MPI_Count max_integers, MPI_Count max_addresses, MPI_Count max_large_counts, MPI_Count max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Count array_of_large_counts[], MPI_Datatype array_of_datatypes[]) { return MPI_SUCCESS; }
 int MPI_Type_get_envelope(MPI_Datatype datatype, int *num_integers, int *num_addresses, int *num_datatypes, int *combiner) { if(num_integers)*num_integers=0; if(num_addresses)*num_addresses=0; if(num_datatypes)*num_datatypes=0; if(combiner)*combiner=MPI_COMBINER_NAMED; return MPI_SUCCESS; }
@@ -1920,7 +2192,7 @@ int MPI_Type_get_extent_c(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *exten
 int MPI_Type_get_extent_x(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
 int MPI_Type_get_name(MPI_Datatype datatype, char *type_name, int *resultlen) {
     const char *default_name = predefined_type_name(datatype);
-    return get_object_name(NAME_TYPE, (intptr_t)datatype, default_name ? default_name : "", type_name, resultlen);
+    return get_object_name(OBJ_TYPE, (intptr_t)datatype, default_name ? default_name : "", type_name, resultlen);
 }
 int MPI_Type_get_true_extent(MPI_Datatype datatype, MPI_Aint *true_lb, MPI_Aint *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
 int MPI_Type_get_true_extent_c(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
@@ -1929,10 +2201,12 @@ int MPI_Type_get_value_index(MPI_Datatype value_type, MPI_Datatype index_type, M
 int MPI_Type_indexed(int count, const int array_of_blocklengths[], const int array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
 int MPI_Type_indexed_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
 int MPI_Type_match_size(int typeclass, int size, MPI_Datatype *datatype) { if(datatype)*datatype=MPI_DATATYPE_NULL; return MPI_SUCCESS; }
-int MPI_Type_set_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val) { return MPI_SUCCESS; }
+int MPI_Type_set_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val) {
+    return datatype == MPI_DATATYPE_NULL ? MPI_ERR_TYPE : attr_set(OBJ_TYPE, (intptr_t)datatype, type_keyval, attribute_val);
+}
 int MPI_Type_set_name(MPI_Datatype datatype, const char *type_name) {
     if (datatype == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
-    return set_object_name(NAME_TYPE, (intptr_t)datatype, type_name);
+    return set_object_name(OBJ_TYPE, (intptr_t)datatype, type_name);
 }
 int MPI_Type_size(MPI_Datatype datatype, int *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
 int MPI_Type_size_c(MPI_Datatype datatype, MPI_Count *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
@@ -2043,32 +2317,65 @@ int MPI_Win_create_c(void *base, MPI_Aint size, MPI_Aint disp_unit, MPI_Info inf
 int MPI_Win_create_dynamic(MPI_Info info, MPI_Comm comm, MPI_Win *win) { if(win)*win=(MPI_Win)(intptr_t)next_win_id++; return MPI_SUCCESS; }
 int MPI_Win_create(void *base, MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { if(win)*win=(MPI_Win)(intptr_t)next_win_id++; return MPI_SUCCESS; }
 int MPI_Win_create_errhandler(MPI_Win_errhandler_function *win_errhandler_fn, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=(MPI_Errhandler)(intptr_t)next_errhandler++; return MPI_SUCCESS; }
-int MPI_Win_create_keyval(MPI_Win_copy_attr_function *win_copy_attr_fn, MPI_Win_delete_attr_function *win_delete_attr_fn, int *win_keyval, void *extra_state) { if(win_keyval)*win_keyval=next_keyval++; return MPI_SUCCESS; }
-int MPI_Win_delete_attr(MPI_Win win, int win_keyval) { return MPI_SUCCESS; }
+int MPI_Win_create_keyval(MPI_Win_copy_attr_function *win_copy_attr_fn, MPI_Win_delete_attr_function *win_delete_attr_fn, int *win_keyval, void *extra_state) {
+    if (!win_keyval) return MPI_ERR_ARG;
+    struct keyval *kv = keyval_create(OBJ_WIN, win_keyval, extra_state);
+    if (!kv) return MPI_ERR_NO_MEM;
+    /* Windows cannot be duplicated, so the copy callback never runs. */
+    kv->copy = win_copy_attr_fn == MPI_WIN_NULL_COPY_FN ? COPY_NONE
+             : win_copy_attr_fn == MPI_WIN_DUP_FN       ? COPY_VALUE : COPY_CALL;
+    kv->copy_fn.win = win_copy_attr_fn;
+    kv->delete_fn.win = win_delete_attr_fn;
+    return MPI_SUCCESS;
+}
+int MPI_Win_delete_attr(MPI_Win win, int win_keyval) {
+    if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
+    if (!keyval_lookup(OBJ_WIN, win_keyval)) return MPI_ERR_KEYVAL;
+    return attr_delete(OBJ_WIN, (intptr_t)win, win_keyval);
+}
 int MPI_Win_detach(MPI_Win win, const void *base) { return MPI_SUCCESS; }
 int MPI_Win_fence(int assert, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush_all(MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush_local_all(MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush_local(int rank, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush(int rank, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_free(MPI_Win *win) { if(win){ drop_object_name(NAME_WIN, (intptr_t)*win); *win=MPI_WIN_NULL; } return MPI_SUCCESS; }
-int MPI_Win_free_keyval(int *win_keyval) { if(win_keyval)*win_keyval=MPI_KEYVAL_INVALID; return MPI_SUCCESS; }
-int MPI_Win_get_attr(MPI_Win win, int win_keyval, void *attribute_val, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
+int MPI_Win_free(MPI_Win *win) {
+    if (!win) return MPI_SUCCESS;
+    if (*win != MPI_WIN_NULL) {
+        /* If a delete callback fails, the window is not freed. */
+        int err = attr_delete_all(OBJ_WIN, (intptr_t)*win);
+        if (err != MPI_SUCCESS) return err;
+    }
+    drop_object_name(OBJ_WIN, (intptr_t)*win);
+    *win = MPI_WIN_NULL;
+    return MPI_SUCCESS;
+}
+int MPI_Win_free_keyval(int *win_keyval) { return keyval_free(OBJ_WIN, win_keyval); }
+int MPI_Win_get_attr(MPI_Win win, int win_keyval, void *attribute_val, int *flag) {
+    if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
+    if (!attribute_val || !flag) return MPI_ERR_ARG;
+    /* The stub does not store window state yet, so the predefined window attributes are
+     * not set. */
+    if (win_keyval >= MPI_WIN_BASE && win_keyval <= MPI_WIN_MODEL) { *flag = 0; return MPI_SUCCESS; }
+    return attr_get(OBJ_WIN, (intptr_t)win, win_keyval, attribute_val, flag);
+}
 int MPI_Win_get_errhandler(MPI_Win win, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
 int MPI_Win_get_group(MPI_Win win, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Win_get_info(MPI_Win win, MPI_Info *info_used) { return win == MPI_WIN_NULL ? MPI_ERR_WIN : no_hints_in_use(info_used); }
 int MPI_Win_get_name(MPI_Win win, char *win_name, int *resultlen) {
-    return get_object_name(NAME_WIN, (intptr_t)win, win == MPI_WIN_NULL ? "MPI_WIN_NULL" : "", win_name, resultlen);
+    return get_object_name(OBJ_WIN, (intptr_t)win, win == MPI_WIN_NULL ? "MPI_WIN_NULL" : "", win_name, resultlen);
 }
 int MPI_Win_lock_all(int assert, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_lock(int lock_type, int rank, int assert, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_post(MPI_Group group, int assert, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_set_attr(MPI_Win win, int win_keyval, void *attribute_val) { return MPI_SUCCESS; }
+int MPI_Win_set_attr(MPI_Win win, int win_keyval, void *attribute_val) {
+    return win == MPI_WIN_NULL ? MPI_ERR_WIN : attr_set(OBJ_WIN, (intptr_t)win, win_keyval, attribute_val);
+}
 int MPI_Win_set_errhandler(MPI_Win win, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
 int MPI_Win_set_info(MPI_Win win, MPI_Info info) { return MPI_SUCCESS; }
 int MPI_Win_set_name(MPI_Win win, const char *win_name) {
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
-    return set_object_name(NAME_WIN, (intptr_t)win, win_name);
+    return set_object_name(OBJ_WIN, (intptr_t)win, win_name);
 }
 int MPI_Win_shared_query_c(MPI_Win win, int rank, MPI_Aint *size, MPI_Aint *disp_unit, void *baseptr) { if(size)*size=0; if(disp_unit)*disp_unit=1; if(baseptr)*(void**)baseptr=NULL; return MPI_SUCCESS; }
 int MPI_Win_shared_query(MPI_Win win, int rank, MPI_Aint *size, int *disp_unit, void *baseptr) { if(size)*size=0; if(disp_unit)*disp_unit=1; if(baseptr)*(void**)baseptr=NULL; return MPI_SUCCESS; }
