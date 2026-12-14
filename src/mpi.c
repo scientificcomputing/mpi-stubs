@@ -2239,8 +2239,47 @@ static struct p2p_req *p2p_of(MPI_Request request, int *index) {
     return p2p_lookup(request, index);
 }
 
+/* --- Generalized requests (MPI-5.0 Section 13.2) --- */
+/* The application performs the operation of a generalized request and reports its end
+ * with MPI_Grequest_complete. The request of entry i has the handle GREQ_OFFSET + i. */
+#define GREQ_OFFSET 200000
+struct greq {
+    int live;
+    int complete;   /* MPI_Grequest_complete was called */
+    int freed;      /* MPI_Request_free was called before the completion */
+    MPI_Grequest_query_function *query_fn;
+    MPI_Grequest_free_function *free_fn;
+    MPI_Grequest_cancel_function *cancel_fn;
+    void *extra_state;
+};
+static struct greq *greqs = NULL;
+static int num_greqs = 0, greqs_cap = 0;
+
+static struct greq *greq_of(MPI_Request request) {
+    intptr_t i = (intptr_t)request - GREQ_OFFSET;
+    return i >= 0 && i < num_greqs && greqs[i].live ? &greqs[i] : NULL;
+}
+
+/* Fill status by the query callback. The callback always gets a valid status, which it
+ * may leave partly unset, so the status starts empty. */
+static int greq_query(struct greq *g, MPI_Status *status) {
+    MPI_Status scratch;
+    if (!status || status == MPI_STATUS_IGNORE) status = &scratch;
+    set_empty_status(status);
+    return g->query_fn ? g->query_fn(g->extra_state, status) : MPI_SUCCESS;
+}
+
+/* Run the free callback and release the entry. */
+static int greq_release(struct greq *g) {
+    int err = g->free_fn ? g->free_fn(g->extra_state) : MPI_SUCCESS;
+    g->live = 0;
+    return err;
+}
+
 static enum req_state request_state(MPI_Request request) {
     if (request == MPI_REQUEST_NULL) return REQ_INACTIVE;
+    struct greq *g = greq_of(request);
+    if (g) return g->complete ? REQ_DONE : REQ_PENDING;
     struct p2p_req *r = p2p_of(request, NULL);
     if (r) return r->complete ? REQ_DONE : REQ_PENDING;
     PersistReq *pr = persist_of(request);
@@ -2256,6 +2295,17 @@ static enum req_state request_state(MPI_Request request) {
  * operation. With finish, also release the request, and set *request to MPI_REQUEST_NULL
  * unless it is persistent; a persistent request becomes inactive. */
 static int request_result(MPI_Request *request, MPI_Status *status, int finish) {
+    struct greq *g = greq_of(*request);
+    if (g) {
+        /* A completion function runs the query callback, then the free callback, and
+         * returns the error of the free callback, or else that of the query callback
+         * (Section 13.2). */
+        int err = greq_query(g, status);
+        if (!finish) return err;
+        int free_err = greq_release(g);
+        *request = MPI_REQUEST_NULL;
+        return free_err != MPI_SUCCESS ? free_err : err;
+    }
     int i;
     struct p2p_req *r = p2p_of(*request, &i);
     int err = MPI_SUCCESS;
@@ -2713,6 +2763,8 @@ int MPI_Buffer_iflush(MPI_Request *request) { if(request)*request=(MPI_Request)(
  * status. The function leaves matched, collective and persistent requests unchanged. */
 int MPI_Cancel(MPI_Request *request) {
     if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    struct greq *g = greq_of(*request);
+    if (g) return g->cancel_fn ? g->cancel_fn(g->extra_state, g->complete) : MPI_SUCCESS;
     int i;
     if (p2p_of(*request, &i)) p2p_cancel(i);
     return MPI_SUCCESS;
@@ -3458,8 +3510,25 @@ int MPI_Graphdims_get(MPI_Comm comm, int *nnodes, int *nedges) {
     return MPI_SUCCESS;
 }
 
-int MPI_Grequest_complete(MPI_Request request) { return MPI_SUCCESS; }
-int MPI_Grequest_start(MPI_Grequest_query_function *query_fn, MPI_Grequest_free_function *free_fn, MPI_Grequest_cancel_function *cancel_fn, void *extra_state, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Grequest_complete(MPI_Request request) {
+    struct greq *g = greq_of(request);
+    if (!g || g->complete) return MPI_ERR_REQUEST;
+    g->complete = 1;
+    return g->freed ? greq_release(g) : MPI_SUCCESS;
+}
+int MPI_Grequest_start(MPI_Grequest_query_function *query_fn, MPI_Grequest_free_function *free_fn, MPI_Grequest_cancel_function *cancel_fn, void *extra_state, MPI_Request *request) {
+    if (!request) return MPI_ERR_ARG;
+    int i = 0;
+    while (i < num_greqs && greqs[i].live) i++;
+    if (i == num_greqs) {
+        if (GREQ_OFFSET + num_greqs + 1 >= DUMMY_REQUEST_ID) return MPI_ERR_NO_MEM;
+        if (grow_array((void **)&greqs, &greqs_cap, num_greqs + 1, sizeof(*greqs)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+        num_greqs++;
+    }
+    greqs[i] = (struct greq){ 1, 0, 0, query_fn, free_fn, cancel_fn, extra_state };
+    *request = (MPI_Request)(intptr_t)(GREQ_OFFSET + i);
+    return MPI_SUCCESS;
+}
 
 /* Groups. With one process, a group is either MPI_GROUP_EMPTY or the group of that process,
  * which every other handle denotes. Every constructor whose result is empty returns
@@ -4233,6 +4302,15 @@ int MPI_Register_datarep(const char *datarep, MPI_Datarep_conversion_function *r
 int MPI_Register_datarep_c(const char *datarep, MPI_Datarep_conversion_function_c *read_conversion_fn, MPI_Datarep_conversion_function_c *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Request_free(MPI_Request *request) {
     if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    struct greq *g = greq_of(*request);
+    if (g) {
+        /* The free callback runs at the later of MPI_Request_free and
+         * MPI_Grequest_complete (Section 13.2). */
+        *request = MPI_REQUEST_NULL;
+        if (g->complete) return greq_release(g);
+        g->freed = 1;
+        return MPI_SUCCESS;
+    }
     PersistReq *pr = persist_of(*request);
     if (pr) {
         if ((pr->coll_type == 101 || pr->coll_type == 102) && pr->p2p_req != MPI_REQUEST_NULL) MPI_Request_free(&pr->p2p_req);
