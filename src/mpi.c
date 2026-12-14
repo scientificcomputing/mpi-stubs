@@ -1765,10 +1765,8 @@ static int coll_persist(enum coll_kind kind, const void *sendbuf, MPI_Count send
     r->recvbuf = recvbuf; r->recvcount = recvcount; r->rdispl = rdispl; r->recvtype = recvtype;
     r->op = op; r->root = root; r->comm = comm;
     persist_hold(r, sendtype, recvtype);
-    { int coll_run_(PersistReq *); return coll_run_(r); }
+    return MPI_SUCCESS;
 }
-static int coll_run(PersistReq *r);
-int coll_run_(PersistReq *r) { return coll_run(r); }
 
 /* Run a persistent collective through its blocking large-count form, with the stored
  * entries as one-element arrays. */
