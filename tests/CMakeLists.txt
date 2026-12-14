@@ -99,6 +99,42 @@ add_test(NAME Datatype COMMAND test_datatype)
 add_test(NAME Datatype.stub COMMAND test_datatype stub)
 set_tests_properties(Datatype.stub PROPERTIES LABELS "stub")
 
+# Groups: size and rank, the set operations, inclusion and exclusion by ranks and ranges,
+# the translation of ranks, and communicators made from an empty group. Portable: the test
+# needs one process. Group.stub also checks the stub's answers to erroneous calls.
+mpi_stubs_add_test_executable(test_group test_group.c)
+add_test(NAME Group COMMAND test_group)
+add_test(NAME Group.stub COMMAND test_group stub)
+set_tests_properties(Group.stub PROPERTIES LABELS "stub")
+
+# One-sided communication: window attributes of every flavor, put and get through datatypes
+# with gaps, the accumulate operations, fetch-and-op, compare-and-swap, request-based
+# operations, dynamic windows, and MPI_Reduce_local with predefined and user operations.
+# Portable: the test needs one process. RMA.stub also checks the stub's answers to erroneous
+# calls.
+mpi_stubs_add_test_executable(test_rma test_rma.c)
+add_test(NAME RMA COMMAND test_rma)
+add_test(NAME RMA.stub COMMAND test_rma stub)
+set_tests_properties(RMA.stub PROPERTIES LABELS "stub")
+
+# Error handling: the predefined error classes, the error classes, codes and strings a user
+# adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
+# sessions, and the process sets of a session. Portable: the test needs one process.
+# Errors.stub also checks the stub's answers to erroneous calls and the values of user error
+# codes, which the standard leaves open. Errors.fatal checks that MPI_ERRORS_ARE_FATAL ends
+# the process with the error string, and Errors.fatal_user that it ends it with a nonzero
+# exit status for a user error class.
+mpi_stubs_add_test_executable(test_errors test_errors.c)
+add_test(NAME Errors COMMAND test_errors)
+add_test(NAME Errors.stub COMMAND test_errors stub)
+add_test(NAME Errors.fatal COMMAND test_errors fatal)
+set_tests_properties(Errors.stub PROPERTIES LABELS "stub")
+add_test(NAME Errors.fatal_user COMMAND test_errors fatal_user)
+set_tests_properties(Errors.fatal_user PROPERTIES WILL_FAIL TRUE)
+set_tests_properties(Errors.fatal PROPERTIES
+  PASS_REGULAR_EXPRESSION "MPI error 16: MPI_ERR_OTHER"
+  FAIL_REGULAR_EXPRESSION "returned")
+
 # MPI_Comm_spawn and MPI_Comm_spawn_multiple fail with MPI_ERR_SPAWN.
 # Stub-specific: another MPI may start the processes.
 mpi_stubs_add_test_executable(test_spawn test_spawn.c)
