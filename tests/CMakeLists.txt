@@ -144,6 +144,14 @@ add_test(NAME Grequest COMMAND test_grequest)
 add_test(NAME Grequest.stub COMMAND test_grequest stub)
 set_tests_properties(Grequest.stub PROPERTIES LABELS "stub")
 
+# Buffers for buffered mode: attach and detach for the process, communicators and sessions,
+# MPI_BUFFER_AUTOMATIC, the flush functions, and buffered sends. Portable: the test needs one
+# process. Buffer.stub also checks the stub's answers to erroneous calls.
+mpi_stubs_add_test_executable(test_buffer test_buffer.c)
+add_test(NAME Buffer COMMAND test_buffer)
+add_test(NAME Buffer.stub COMMAND test_buffer stub)
+set_tests_properties(Buffer.stub PROPERTIES LABELS "stub")
+
 # Error handling: the predefined error classes, the error classes, codes and strings a user
 # adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
 # sessions, and the process sets of a session. Portable: the test needs one process.

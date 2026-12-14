@@ -26,6 +26,7 @@ struct state
   char log[16]; /* 'q', 'f' and 'c' (cancel of a pending request) or 'C' (of a complete one) */
   int nlog;
   int query_err, free_err, cancel_err;
+  int status_error; /* if nonzero, the query sets the error field of the status to it */
   int status_valid; /* the query got a status it could write */
 };
 
@@ -47,6 +48,8 @@ static int query_fn(void *extra, MPI_Status *status)
     MPI_Status_set_tag(status, 7);
     MPI_Status_set_elements(status, MPI_INT, 2);
     MPI_Status_set_cancelled(status, 0);
+    if (st->status_error)
+      MPI_Status_set_error(status, st->status_error);
   }
   return st->query_err;
 }
@@ -118,13 +121,14 @@ static void test_errors(void)
   start(&st, &req);
   st.cancel_err = MPI_ERR_BUFFER;
   CHECK(error_class(MPI_Cancel(&req)) == MPI_ERR_BUFFER);
+  /* The free callback runs after a failed query. Which error the completion returns then
+   * differs between implementations; test_stub checks the stub's. */
   st.query_err = MPI_ERR_BUFFER;
   CHECK_MPI(MPI_Grequest_complete(req));
-  CHECK(error_class(MPI_Wait(&req, MPI_STATUS_IGNORE)) == MPI_ERR_BUFFER);
+  MPI_Wait(&req, MPI_STATUS_IGNORE);
   CHECK(req == MPI_REQUEST_NULL && strcmp(st.log, "cqf") == 0);
 
   start(&st, &req);
-  st.query_err = MPI_ERR_BUFFER;
   st.free_err = MPI_ERR_TAG;
   CHECK_MPI(MPI_Grequest_complete(req));
   CHECK(error_class(MPI_Wait(&req, MPI_STATUS_IGNORE)) == MPI_ERR_TAG);
@@ -253,6 +257,52 @@ static void test_stub(void)
 {
   struct state st;
   MPI_Request req;
+  /* A failed query alone gives its error; with both callbacks failing, the free callback's
+   * error, the last one, wins (Section 13.2). */
+  start(&st, &req);
+  st.query_err = MPI_ERR_BUFFER;
+  CHECK_MPI(MPI_Grequest_complete(req));
+  CHECK(error_class(MPI_Wait(&req, MPI_STATUS_IGNORE)) == MPI_ERR_BUFFER);
+  start(&st, &req);
+  st.query_err = MPI_ERR_BUFFER;
+  st.free_err = MPI_ERR_TAG;
+  CHECK_MPI(MPI_Grequest_complete(req));
+  CHECK(error_class(MPI_Wait(&req, MPI_STATUS_IGNORE)) == MPI_ERR_TAG);
+
+  /* A successful multiple status call keeps an error field that the query set. The
+   * standard tells users not to set it, so only the stub's answer is checked. */
+  start(&st, &req);
+  st.status_error = MPI_ERR_OTHER;
+  CHECK_MPI(MPI_Grequest_complete(req));
+  MPI_Status one[1];
+  int flag = 0;
+  CHECK_MPI(MPI_Request_get_status_all(1, &req, &flag, one));
+  CHECK(flag && one[0].MPI_ERROR == MPI_ERR_OTHER);
+  int outcount = -1, indices[1];
+  CHECK_MPI(MPI_Request_get_status_some(1, &req, &outcount, indices, one));
+  CHECK(outcount == 1 && one[0].MPI_ERROR == MPI_ERR_OTHER);
+  MPI_Request copy = req;
+  CHECK_MPI(MPI_Waitall(1, &req, one));
+  CHECK(one[0].MPI_ERROR == MPI_ERR_OTHER);
+
+  /* Every completion and status function rejects a stale handle. */
+  MPI_Status stale;
+  int index = -1;
+  CHECK(error_class(MPI_Wait(&copy, &stale)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Test(&copy, &flag, &stale)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Request_free(&copy)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Cancel(&copy)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Request_get_status(copy, &flag, &stale)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Waitall(1, &copy, one)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Waitany(1, &copy, &index, &stale)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Waitsome(1, &copy, &outcount, indices, one)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Testall(1, &copy, &flag, one)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Testany(1, &copy, &index, &flag, &stale)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Testsome(1, &copy, &outcount, indices, one)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Request_get_status_all(1, &copy, &flag, one)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Request_get_status_any(1, &copy, &index, &flag, &stale)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Request_get_status_some(1, &copy, &outcount, indices, one)) == MPI_ERR_REQUEST);
+
   CHECK(error_class(MPI_Grequest_start(query_fn, free_fn, cancel_fn, &st, NULL)) == MPI_ERR_ARG);
   start(&st, &req);
   /* No other thread can complete the request while the only one waits. */

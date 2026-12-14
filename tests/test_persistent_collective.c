@@ -284,6 +284,14 @@ static void test_stub(MPI_Comm comm, MPI_Info info)
   CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
   CHECK_MPI(MPI_Request_free(&req));
   CHECK(error_class(MPI_Bcast_init(&a, 1, MPI_INT, 0, comm, info, NULL)) == MPI_ERR_REQUEST);
+  /* MPI_REQUEST_NULL cannot be started, and a null pointer is not a request. */
+  req = MPI_REQUEST_NULL;
+  CHECK(error_class(MPI_Start(&req)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Start(NULL)) == MPI_ERR_ARG);
+  CHECK(error_class(MPI_Startall(1, &req)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Startall(1, NULL)) == MPI_ERR_ARG);
+  CHECK(error_class(MPI_Startall(-1, &req)) == MPI_ERR_ARG);
+  CHECK_MPI(MPI_Startall(0, NULL));
 }
 
 int main(int argc, char **argv)
