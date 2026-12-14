@@ -203,6 +203,21 @@ static void test_copy_on_dup(void)
   CHECK_MPI(MPI_Comm_split(comm, 0, 0, &split));
   CHECK(comm_attr(split, value) == -1);
   CHECK_MPI(MPI_Comm_free(&split));
+  /* MPI_Comm_idup copies like MPI_Comm_dup. Its request is active, even if the duplicate
+   * is complete, until a wait or test completes it (Section 7.4.2). */
+  MPI_Comm idup;
+  MPI_Request req = MPI_REQUEST_NULL;
+  CHECK_MPI(MPI_Comm_idup(comm, &idup, &req));
+  CHECK(req != MPI_REQUEST_NULL);
+  CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+  CHECK(req == MPI_REQUEST_NULL);
+  CHECK(comm_attr(idup, value) == 2 && comm_attr(idup, none) == -1);
+  CHECK_MPI(MPI_Comm_free(&idup));
+  CHECK_MPI(MPI_Comm_idup_with_info(comm, MPI_INFO_NULL, &idup, &req));
+  CHECK(req != MPI_REQUEST_NULL);
+  CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+  CHECK(comm_attr(idup, value) == 2);
+  CHECK_MPI(MPI_Comm_free(&idup));
   CHECK_MPI(MPI_Comm_free(&dup));
   CHECK_MPI(MPI_Comm_free(&comm));
   CHECK_MPI(MPI_Comm_free_keyval(&none));
