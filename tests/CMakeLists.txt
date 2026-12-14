@@ -136,6 +136,14 @@ add_test(NAME Partitioned COMMAND test_partitioned)
 add_test(NAME Partitioned.stub COMMAND test_partitioned stub)
 set_tests_properties(Partitioned.stub PROPERTIES LABELS "stub")
 
+# Generalized requests: when the query, free and cancel callbacks run, and which errors the
+# calls that run them return. Portable: the test needs one process. Grequest.stub also checks
+# the stub's answers to erroneous calls.
+mpi_stubs_add_test_executable(test_grequest test_grequest.c)
+add_test(NAME Grequest COMMAND test_grequest)
+add_test(NAME Grequest.stub COMMAND test_grequest stub)
+set_tests_properties(Grequest.stub PROPERTIES LABELS "stub")
+
 # Error handling: the predefined error classes, the error classes, codes and strings a user
 # adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
 # sessions, and the process sets of a session. Portable: the test needs one process.
