@@ -110,6 +110,10 @@ The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linu
 
 * **Attribute Caching**: Communicators, datatypes and windows cache attributes, as MPI-5.0 Section 7.7 specifies. `MPI_Comm_dup` and `MPI_Type_dup` copy an attribute only when its copy callback asks for it. The delete callback runs when an attribute is replaced or deleted, or when its object is freed. `MPI_Finalize` first deletes the attributes of `MPI_COMM_SELF`, the most recently set first. An error from a callback is returned by the call that ran it.
 
+* **Error Handling**: Every error is returned to the caller; no MPI function calls an error handler when it fails. The `MPI_*_call_errhandler` functions call the handler attached to the object: a user function, `MPI_ERRORS_RETURN`, or `MPI_ERRORS_ARE_FATAL` and `MPI_ERRORS_ABORT`, which print the error string and end the process. Each object reports the handler MPI-5.0 Chapter 9 prescribes: the predefined communicators and new windows start with `MPI_ERRORS_ARE_FATAL`, a new communicator inherits the handler of the one it is made from, and a new file gets the handler of `MPI_FILE_NULL`. Error classes, codes and strings can be added and removed, and `MPI_LASTUSEDCODE` gives the largest error class. Null and freed communicators, sessions, groups, windows, files and error handlers give the matching error class.
+
+* **Sessions**: `MPI_Session_init` makes a session with the given error handler. Its process sets are `"mpi://WORLD"` and `"mpi://SELF"`, which both hold the one process.
+
 ## 📜 License
 
 This project is licensed under the MIT License - see the [LICENSE](https://www.google.com/search?q=LICENSE) file for details.

@@ -39,7 +39,6 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, MPI_Offset offset) 
 #define HANDLE_OFFSET 4096
 
 static int next_win_id = HANDLE_OFFSET;
-static int next_errhandler = HANDLE_OFFSET;
 static int next_op_id = HANDLE_OFFSET;
 static int next_group_id = HANDLE_OFFSET;
 
@@ -118,6 +117,14 @@ static int comm_index(MPI_Comm comm) {
     return (cid >= 0 && cid < MAX_COMM_IDS) ? cid : -1;
 }
 
+/* MPI_COMM_WORLD, MPI_COMM_SELF, and every communicator created and not yet freed. */
+static int comm_valid(MPI_Comm comm) {
+    if (comm == MPI_COMM_WORLD || comm == MPI_COMM_SELF) return 1;
+    int cid = comm_index(comm);
+    return cid >= HANDLE_OFFSET && comm_active[cid];
+}
+#define CHECK_COMM(comm) do { if (!comm_valid(comm)) return MPI_ERR_COMM; } while (0)
+
 /* The topology of comm, or NULL if comm has none. */
 static const struct comm_topo *comm_topology(MPI_Comm comm) {
     int cid = comm_index(comm);
@@ -155,14 +162,6 @@ static int allocate_comm_id() {
     return id < 0 ? HANDLE_OFFSET : id;
 }
 
-/* Create a communicator with topology t, which it takes ownership of. */
-static int create_topo_comm(struct comm_topo *t, MPI_Comm *newcomm) {
-    int cid = find_free_comm_id();
-    if (cid < 0) { topo_free(t); return MPI_ERR_INTERN; }
-    set_comm_topology(cid, t);
-    *newcomm = (MPI_Comm)(intptr_t)cid;
-    return MPI_SUCCESS;
-}
 
 /* The number of receive blocks (in-neighbours) and send blocks (out-neighbours) of a
  * neighbourhood collective on a communicator with topology t. A Cartesian grid has two
@@ -335,7 +334,7 @@ static int no_hints_in_use(MPI_Info *info_used) {
  * kind of object and its handle. An object without an entry has its default name: the
  * name of the handle for a predefined object, and an empty string otherwise. Freeing an
  * object removes its entry, because the stub reuses communicator and datatype handles. */
-enum object_kind { OBJ_COMM, OBJ_TYPE, OBJ_WIN };
+enum object_kind { OBJ_COMM, OBJ_TYPE, OBJ_WIN, OBJ_FILE, OBJ_SESSION };
 struct object_name { int kind; intptr_t handle; char name[MPI_MAX_OBJECT_NAME]; };
 static struct object_name *object_names = NULL;
 static int num_object_names = 0, object_names_cap = 0;
@@ -634,6 +633,398 @@ static int attr_copy_all(int kind, intptr_t oldhandle, intptr_t newhandle) {
         attr_drop_all(kind, newhandle);
     }
     return err;
+}
+
+/* --- Error classes, codes and strings (MPI-5.0 Sections 9.4 and 9.5.1) --- */
+/* The predefined error classes are MPI_SUCCESS to MPI_ERR_ABI, and the return codes of the
+ * tool information interface are MPI_T_ERR_CANNOT_INIT to MPI_T_ERR_PVAR_NO_ATOMIC. Every
+ * error code the stub returns is one of these classes. */
+static const char *const error_strings[] = {
+    [MPI_SUCCESS] = "MPI_SUCCESS: no error",
+    [MPI_ERR_BUFFER] = "MPI_ERR_BUFFER: invalid buffer pointer argument",
+    [MPI_ERR_COUNT] = "MPI_ERR_COUNT: invalid count argument",
+    [MPI_ERR_TYPE] = "MPI_ERR_TYPE: invalid datatype argument",
+    [MPI_ERR_TAG] = "MPI_ERR_TAG: invalid tag argument",
+    [MPI_ERR_COMM] = "MPI_ERR_COMM: invalid communicator argument",
+    [MPI_ERR_RANK] = "MPI_ERR_RANK: invalid rank argument",
+    [MPI_ERR_REQUEST] = "MPI_ERR_REQUEST: invalid request argument",
+    [MPI_ERR_ROOT] = "MPI_ERR_ROOT: invalid root argument",
+    [MPI_ERR_GROUP] = "MPI_ERR_GROUP: invalid group argument",
+    [MPI_ERR_OP] = "MPI_ERR_OP: invalid operation argument",
+    [MPI_ERR_TOPOLOGY] = "MPI_ERR_TOPOLOGY: invalid topology argument",
+    [MPI_ERR_DIMS] = "MPI_ERR_DIMS: invalid dimension argument",
+    [MPI_ERR_ARG] = "MPI_ERR_ARG: invalid argument of some other kind",
+    [MPI_ERR_UNKNOWN] = "MPI_ERR_UNKNOWN: unknown error",
+    [MPI_ERR_TRUNCATE] = "MPI_ERR_TRUNCATE: message truncated on receive",
+    [MPI_ERR_OTHER] = "MPI_ERR_OTHER: known error not in this list",
+    [MPI_ERR_INTERN] = "MPI_ERR_INTERN: internal MPI (implementation) error",
+    [MPI_ERR_PENDING] = "MPI_ERR_PENDING: pending request",
+    [MPI_ERR_IN_STATUS] = "MPI_ERR_IN_STATUS: error code is in status",
+    [MPI_ERR_ACCESS] = "MPI_ERR_ACCESS: permission denied",
+    [MPI_ERR_AMODE] = "MPI_ERR_AMODE: error related to the amode passed to MPI_FILE_OPEN",
+    [MPI_ERR_ASSERT] = "MPI_ERR_ASSERT: invalid assertion argument",
+    [MPI_ERR_BAD_FILE] = "MPI_ERR_BAD_FILE: invalid file name (e.g., path name too long)",
+    [MPI_ERR_BASE] = "MPI_ERR_BASE: invalid base passed to MPI_FREE_MEM",
+    [MPI_ERR_CONVERSION] = "MPI_ERR_CONVERSION: an error occurred in a user supplied data conversion function",
+    [MPI_ERR_DISP] = "MPI_ERR_DISP: invalid displacement argument",
+    [MPI_ERR_DUP_DATAREP] = "MPI_ERR_DUP_DATAREP: conversion functions could not be registered because a data representation identifier that was already defined was passed to MPI_REGISTER_DATAREP",
+    [MPI_ERR_FILE_EXISTS] = "MPI_ERR_FILE_EXISTS: file exists",
+    [MPI_ERR_FILE_IN_USE] = "MPI_ERR_FILE_IN_USE: file operation could not be completed, as the file is currently open by some process",
+    [MPI_ERR_FILE] = "MPI_ERR_FILE: invalid file handle argument",
+    [MPI_ERR_INFO_KEY] = "MPI_ERR_INFO_KEY: key longer than MPI_MAX_INFO_KEY",
+    [MPI_ERR_INFO_NOKEY] = "MPI_ERR_INFO_NOKEY: invalid key passed to MPI_INFO_DELETE",
+    [MPI_ERR_INFO_VALUE] = "MPI_ERR_INFO_VALUE: value longer than MPI_MAX_INFO_VAL",
+    [MPI_ERR_INFO] = "MPI_ERR_INFO: invalid info argument",
+    [MPI_ERR_IO] = "MPI_ERR_IO: other I/O error",
+    [MPI_ERR_KEYVAL] = "MPI_ERR_KEYVAL: invalid keyval argument",
+    [MPI_ERR_LOCKTYPE] = "MPI_ERR_LOCKTYPE: invalid locktype argument",
+    [MPI_ERR_NAME] = "MPI_ERR_NAME: invalid service name passed to MPI_LOOKUP_NAME",
+    [MPI_ERR_NO_MEM] = "MPI_ERR_NO_MEM: MPI_ALLOC_MEM failed because memory is exhausted",
+    [MPI_ERR_NOT_SAME] = "MPI_ERR_NOT_SAME: collective argument not identical on all processes, or collective routines called in a different order by different processes",
+    [MPI_ERR_NO_SPACE] = "MPI_ERR_NO_SPACE: not enough space",
+    [MPI_ERR_NO_SUCH_FILE] = "MPI_ERR_NO_SUCH_FILE: file does not exist",
+    [MPI_ERR_PORT] = "MPI_ERR_PORT: invalid port name passed to MPI_COMM_CONNECT",
+    [MPI_ERR_QUOTA] = "MPI_ERR_QUOTA: quota exceeded",
+    [MPI_ERR_READ_ONLY] = "MPI_ERR_READ_ONLY: read-only file or file system",
+    [MPI_ERR_RMA_ATTACH] = "MPI_ERR_RMA_ATTACH: memory cannot be attached (e.g., because of resource exhaustion)",
+    [MPI_ERR_RMA_CONFLICT] = "MPI_ERR_RMA_CONFLICT: conflicting accesses to window",
+    [MPI_ERR_RMA_RANGE] = "MPI_ERR_RMA_RANGE: target memory is not part of the window (in the case of a window created with MPI_WIN_CREATE_DYNAMIC, target memory is not attached)",
+    [MPI_ERR_RMA_SHARED] = "MPI_ERR_RMA_SHARED: memory cannot be shared (e.g., some process in the group of the specified communicator cannot expose shared memory)",
+    [MPI_ERR_RMA_SYNC] = "MPI_ERR_RMA_SYNC: wrong synchronization of RMA calls",
+    [MPI_ERR_SERVICE] = "MPI_ERR_SERVICE: invalid service name passed to MPI_UNPUBLISH_NAME",
+    [MPI_ERR_SIZE] = "MPI_ERR_SIZE: invalid size argument",
+    [MPI_ERR_SPAWN] = "MPI_ERR_SPAWN: error in spawning processes",
+    [MPI_ERR_UNSUPPORTED_DATAREP] = "MPI_ERR_UNSUPPORTED_DATAREP: unsupported datarep passed to MPI_FILE_SET_VIEW",
+    [MPI_ERR_UNSUPPORTED_OPERATION] = "MPI_ERR_UNSUPPORTED_OPERATION: unsupported operation, such as seeking on a file that supports sequential access only",
+    [MPI_ERR_WIN] = "MPI_ERR_WIN: invalid window argument",
+    [MPI_ERR_RMA_FLAVOR] = "MPI_ERR_RMA_FLAVOR: passed window has the wrong flavor for the called function",
+    [MPI_ERR_PROC_ABORTED] = "MPI_ERR_PROC_ABORTED: operation failed because a peer process has aborted",
+    [MPI_ERR_VALUE_TOO_LARGE] = "MPI_ERR_VALUE_TOO_LARGE: value is too large to store",
+    [MPI_ERR_SESSION] = "MPI_ERR_SESSION: invalid session argument",
+    [MPI_ERR_ERRHANDLER] = "MPI_ERR_ERRHANDLER: invalid error handler argument",
+    [MPI_ERR_ABI] = "MPI_ERR_ABI: the Fortran properties were set already",
+};
+static const char *const tool_error_strings[] = {
+    [MPI_T_ERR_CANNOT_INIT - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_CANNOT_INIT: interface not in the state to be initialized",
+    [MPI_T_ERR_NOT_ACCESSIBLE - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_NOT_ACCESSIBLE: requested functionality not accessible",
+    [MPI_T_ERR_NOT_INITIALIZED - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_NOT_INITIALIZED: interface not initialized",
+    [MPI_T_ERR_NOT_SUPPORTED - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_NOT_SUPPORTED: requested functionality not supported",
+    [MPI_T_ERR_MEMORY - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_MEMORY: out of memory",
+    [MPI_T_ERR_INVALID - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_INVALID: invalid or bad parameter value(s)",
+    [MPI_T_ERR_INVALID_INDEX - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_INVALID_INDEX: the index is invalid",
+    [MPI_T_ERR_INVALID_ITEM - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_INVALID_ITEM: the item index is invalid",
+    [MPI_T_ERR_INVALID_SESSION - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_INVALID_SESSION: session argument is not a valid session",
+    [MPI_T_ERR_INVALID_HANDLE - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_INVALID_HANDLE: the handle is invalid",
+    [MPI_T_ERR_INVALID_NAME - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_INVALID_NAME: the variable or category name is invalid",
+    [MPI_T_ERR_OUT_OF_HANDLES - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_OUT_OF_HANDLES: no more handles available",
+    [MPI_T_ERR_OUT_OF_SESSIONS - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_OUT_OF_SESSIONS: no more sessions available",
+    [MPI_T_ERR_CVAR_SET_NOT_NOW - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_CVAR_SET_NOT_NOW: variable cannot be set at this moment",
+    [MPI_T_ERR_CVAR_SET_NEVER - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_CVAR_SET_NEVER: variable cannot be set until end of execution",
+    [MPI_T_ERR_PVAR_NO_WRITE - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_PVAR_NO_WRITE: variable cannot be written or reset",
+    [MPI_T_ERR_PVAR_NO_STARTSTOP - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_PVAR_NO_STARTSTOP: variable cannot be started or stopped",
+    [MPI_T_ERR_PVAR_NO_ATOMIC - MPI_T_ERR_CANNOT_INIT] = "MPI_T_ERR_PVAR_NO_ATOMIC: variable cannot be read and written atomically",
+};
+#define NUM_ERROR_STRINGS ((int)(sizeof(error_strings) / sizeof(error_strings[0])))
+#define NUM_TOOL_ERROR_STRINGS ((int)(sizeof(tool_error_strings) / sizeof(tool_error_strings[0])))
+
+/* The string of a predefined error class, or NULL if errorcode is not one. */
+static const char *predefined_error_string(int errorcode) {
+    if (errorcode >= 0 && errorcode < NUM_ERROR_STRINGS) return error_strings[errorcode];
+    int t = errorcode - MPI_T_ERR_CANNOT_INIT;
+    if (t >= 0 && t < NUM_TOOL_ERROR_STRINGS) return tool_error_strings[t];
+    return NULL;
+}
+
+/* The error classes and codes added with MPI_Add_error_class and MPI_Add_error_code. Both
+ * take values above MPI_ERR_LASTCODE from one counter, which never goes back, so a removed
+ * value is not given out again. A class is its own class. string is NULL until
+ * MPI_Add_error_string sets it. */
+struct user_error { int code, errclass; char *string; };
+static struct user_error *user_errors = NULL;
+static int num_user_errors = 0, user_errors_cap = 0;
+static int next_error_code = MPI_ERR_LASTCODE + 1;
+/* The value of the attribute MPI_LASTUSEDCODE of MPI_COMM_WORLD: the largest error class,
+ * MPI_ERR_LASTCODE while the user has added none (Section 9.5.1). */
+static int last_used_code = MPI_ERR_LASTCODE;
+
+static struct user_error *find_user_error(int code) {
+    for (int i = 0; i < num_user_errors; i++)
+        if (user_errors[i].code == code) return &user_errors[i];
+    return NULL;
+}
+
+static int add_user_error(int errclass, int *code) {
+    if (!code) return MPI_ERR_ARG;
+    if (next_error_code == INT_MAX) return MPI_ERR_INTERN;
+    if (grow_array((void **)&user_errors, &user_errors_cap, num_user_errors + 1, sizeof(*user_errors)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    int c = next_error_code++;
+    user_errors[num_user_errors++] = (struct user_error){ c, errclass ? errclass : c, NULL };
+    *code = c;
+    return MPI_SUCCESS;
+}
+
+int MPI_Add_error_class(int *errorclass) {
+    int err = add_user_error(0, errorclass);
+    if (err == MPI_SUCCESS) last_used_code = *errorclass;
+    return err;
+}
+int MPI_Add_error_code(int errorclass, int *errorcode) {
+    /* errorclass is a predefined class other than MPI_SUCCESS, or one the user added. */
+    struct user_error *e = find_user_error(errorclass);
+    int predefined = errorclass > MPI_SUCCESS && predefined_error_string(errorclass);
+    if (!predefined && !(e && e->errclass == e->code)) return MPI_ERR_ARG;
+    return add_user_error(errorclass, errorcode);
+}
+int MPI_Add_error_string(int errorcode, const char *string) {
+    struct user_error *e = find_user_error(errorcode);
+    if (!e || !string || strlen(string) >= MPI_MAX_ERROR_STRING) return MPI_ERR_ARG;
+    char *copy = (char *)malloc(strlen(string) + 1);
+    if (!copy) return MPI_ERR_NO_MEM;
+    strcpy(copy, string);
+    free(e->string);
+    e->string = copy;
+    return MPI_SUCCESS;
+}
+/* Removing what was not added, a class that still has codes, or a code that still has a
+ * string is erroneous (Section 9.5.1); the stub returns MPI_ERR_ARG. It also refuses a class
+ * that still has a string, which the mpi4py test suite expects. */
+int MPI_Remove_error_class(int errorclass) {
+    struct user_error *e = find_user_error(errorclass);
+    if (!e || e->errclass != errorclass || e->string) return MPI_ERR_ARG;
+    for (int i = 0; i < num_user_errors; i++)
+        if (user_errors[i].errclass == errorclass && user_errors[i].code != errorclass) return MPI_ERR_ARG;
+    *e = user_errors[--num_user_errors];
+    last_used_code = MPI_ERR_LASTCODE;
+    for (int i = 0; i < num_user_errors; i++)
+        if (user_errors[i].errclass == user_errors[i].code && user_errors[i].code > last_used_code) last_used_code = user_errors[i].code;
+    return MPI_SUCCESS;
+}
+int MPI_Remove_error_code(int errorcode) {
+    struct user_error *e = find_user_error(errorcode);
+    if (!e || e->errclass == errorcode || e->string) return MPI_ERR_ARG;
+    *e = user_errors[--num_user_errors];
+    return MPI_SUCCESS;
+}
+int MPI_Remove_error_string(int errorcode) {
+    struct user_error *e = find_user_error(errorcode);
+    if (!e || !e->string) return MPI_ERR_ARG;
+    free(e->string);
+    e->string = NULL;
+    return MPI_SUCCESS;
+}
+int MPI_Error_class(int errorcode, int *errorclass) {
+    if (!errorclass) return MPI_ERR_ARG;
+    struct user_error *e = find_user_error(errorcode);
+    if (e) { *errorclass = e->errclass; return MPI_SUCCESS; }
+    if (!predefined_error_string(errorcode)) return MPI_ERR_ARG;
+    *errorclass = errorcode;
+    return MPI_SUCCESS;
+}
+/* A user error code or class without a string has the empty string (Section 9.5.1). */
+int MPI_Error_string(int errorcode, char *string, int *resultlen) {
+    if (!string || !resultlen) return MPI_ERR_ARG;
+    struct user_error *e = find_user_error(errorcode);
+    const char *s = e ? (e->string ? e->string : "") : predefined_error_string(errorcode);
+    if (!s) return MPI_ERR_ARG;
+    strcpy(string, s);
+    *resultlen = (int)strlen(s);
+    return MPI_SUCCESS;
+}
+
+/* --- Error handlers (MPI-5.0 Sections 9.3 and 9.5.2) --- */
+/* An error handler made by MPI_XXX_create_errhandler has the handle ERRH_OFFSET + i. It is
+ * reference counted: the handle from the constructor, every handle that
+ * MPI_XXX_get_errhandler returned, and every object it is attached to hold one reference.
+ * MPI_Errhandler_free drops one, and the entry is reused when none remain.
+ *
+ * The stub returns every error to the caller, as if every object had MPI_ERRORS_RETURN
+ * attached: no MPI procedure invokes an error handler when it fails. Only
+ * MPI_XXX_call_errhandler invokes them. The handler that MPI_XXX_get_errhandler reports is
+ * the one the standard prescribes: MPI_ERRORS_ARE_FATAL for the predefined communicators
+ * and new windows, the handler of the parent for a new communicator, and the default file
+ * handler, MPI_ERRORS_RETURN unless the user changes it, for a new file (Section 14.7). */
+struct errhandler { int kind; void (*fn)(void); int refs; };
+static struct errhandler *errhandlers = NULL;
+static int num_errhandlers = 0, errhandlers_cap = 0;
+#define ERRH_OFFSET HANDLE_OFFSET
+
+/* The handler attached to each object that has one other than its default. */
+struct errhandler_link { int kind; intptr_t handle; MPI_Errhandler errhandler; };
+static struct errhandler_link *errhandler_links = NULL;
+static int num_errhandler_links = 0, errhandler_links_cap = 0;
+
+static int errhandler_is_predefined(MPI_Errhandler e) {
+    return e == MPI_ERRORS_ARE_FATAL || e == MPI_ERRORS_ABORT || e == MPI_ERRORS_RETURN;
+}
+/* The entry of a user error handler, or NULL. */
+static struct errhandler *errhandler_entry(MPI_Errhandler e) {
+    intptr_t i = (intptr_t)e - ERRH_OFFSET;
+    return i >= 0 && i < num_errhandlers && errhandlers[i].refs > 0 ? &errhandlers[i] : NULL;
+}
+static void errhandler_ref(MPI_Errhandler e) { struct errhandler *h = errhandler_entry(e); if (h) h->refs++; }
+static void errhandler_release(MPI_Errhandler e) { struct errhandler *h = errhandler_entry(e); if (h) h->refs--; }
+
+static int errhandler_create(int kind, void (*fn)(void), MPI_Errhandler *errhandler) {
+    if (!errhandler || !fn) return MPI_ERR_ARG;
+    int i = 0;
+    while (i < num_errhandlers && errhandlers[i].refs > 0) i++;
+    if (i == num_errhandlers) {
+        if (grow_array((void **)&errhandlers, &errhandlers_cap, num_errhandlers + 1, sizeof(*errhandlers)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+        num_errhandlers++;
+    }
+    errhandlers[i] = (struct errhandler){ kind, fn, 1 };
+    *errhandler = (MPI_Errhandler)(intptr_t)(ERRH_OFFSET + i);
+    return MPI_SUCCESS;
+}
+
+static struct errhandler_link *find_errhandler_link(int kind, intptr_t handle) {
+    for (int i = 0; i < num_errhandler_links; i++)
+        if (errhandler_links[i].kind == kind && errhandler_links[i].handle == handle) return &errhandler_links[i];
+    return NULL;
+}
+/* The error handler attached to an object. */
+static MPI_Errhandler errhandler_of(int kind, intptr_t handle) {
+    struct errhandler_link *l = find_errhandler_link(kind, handle);
+    if (l) return l->errhandler;
+    if (kind == OBJ_FILE) return handle == (intptr_t)MPI_FILE_NULL ? MPI_ERRORS_RETURN : errhandler_of(OBJ_FILE, (intptr_t)MPI_FILE_NULL);
+    return MPI_ERRORS_ARE_FATAL;
+}
+/* Attach e to an object, in place of the handler it had. */
+static int errhandler_attach(int kind, intptr_t handle, MPI_Errhandler e) {
+    struct errhandler_link *l = find_errhandler_link(kind, handle);
+    if (!l) {
+        if (grow_array((void **)&errhandler_links, &errhandler_links_cap, num_errhandler_links + 1, sizeof(*errhandler_links)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+        l = &errhandler_links[num_errhandler_links++];
+        *l = (struct errhandler_link){ kind, handle, MPI_ERRORS_ARE_FATAL };
+    }
+    errhandler_ref(e);
+    errhandler_release(l->errhandler);
+    l->errhandler = e;
+    return MPI_SUCCESS;
+}
+/* Forget the handler of an object that is freed, because the stub reuses handles. */
+static void errhandler_detach(int kind, intptr_t handle) {
+    struct errhandler_link *l = find_errhandler_link(kind, handle);
+    if (!l) return;
+    errhandler_release(l->errhandler);
+    *l = errhandler_links[--num_errhandler_links];
+}
+/* Give a new object the handler that the object it was made from has now: a communicator
+ * the handler of its parent, a file the default file handler. If memory runs out, the new
+ * object keeps its default. */
+static void errhandler_inherit(int kind, intptr_t handle, intptr_t parent) {
+    errhandler_detach(kind, handle);
+    errhandler_attach(kind, handle, errhandler_of(kind, parent));
+}
+
+/* An error handler that can be attached to objects of this kind: a predefined one, or one
+ * made for this kind. */
+static int errhandler_check(int kind, MPI_Errhandler e) {
+    if (errhandler_is_predefined(e)) return MPI_SUCCESS;
+    struct errhandler *h = errhandler_entry(e);
+    if (!h) return MPI_ERR_ERRHANDLER;
+    return h->kind == kind ? MPI_SUCCESS : MPI_ERR_ARG;
+}
+/* MPI_XXX_set_errhandler */
+static int errhandler_set(int kind, intptr_t handle, MPI_Errhandler e) {
+    int err = errhandler_check(kind, e);
+    return err != MPI_SUCCESS ? err : errhandler_attach(kind, handle, e);
+}
+/* MPI_XXX_get_errhandler: the caller gets a reference, which it frees with
+ * MPI_Errhandler_free (Section 9.3). */
+static int errhandler_get(int kind, intptr_t handle, MPI_Errhandler *e) {
+    if (!e) return MPI_ERR_ARG;
+    *e = errhandler_of(kind, handle);
+    errhandler_ref(*e);
+    return MPI_SUCCESS;
+}
+/* MPI_XXX_call_errhandler (Section 9.5.2): a user handler gets the address of the object
+ * handle and of the error code, and no further arguments. MPI_ERRORS_ARE_FATAL and
+ * MPI_ERRORS_ABORT print the error string and end the process with MPI_Abort, whose exit
+ * status is the error code, or 1 for MPI_SUCCESS. */
+static int errhandler_call(int kind, intptr_t handle, int errorcode) {
+    MPI_Errhandler e = errhandler_of(kind, handle);
+    if (e == MPI_ERRORS_RETURN) return MPI_SUCCESS;
+    if (e == MPI_ERRORS_ARE_FATAL || e == MPI_ERRORS_ABORT) {
+        char s[MPI_MAX_ERROR_STRING];
+        int len = 0;
+        if (MPI_Error_string(errorcode, s, &len) != MPI_SUCCESS) strcpy(s, "unknown error code");
+        fprintf(stderr, "MPI error %d: %s\n", errorcode, s);
+        return MPI_Abort(MPI_COMM_WORLD, errorcode != MPI_SUCCESS ? errorcode : 1);
+    }
+    struct errhandler *h = errhandler_entry(e);
+    if (!h) return MPI_ERR_INTERN;
+    void (*fn)(void) = h->fn; /* the handler may create error handlers, which moves h */
+    switch (kind) {
+        case OBJ_COMM: { MPI_Comm c = (MPI_Comm)handle; ((MPI_Comm_errhandler_function *)fn)(&c, &errorcode); break; }
+        case OBJ_WIN: { MPI_Win w = (MPI_Win)handle; ((MPI_Win_errhandler_function *)fn)(&w, &errorcode); break; }
+        case OBJ_FILE: { MPI_File f = (MPI_File)handle; ((MPI_File_errhandler_function *)fn)(&f, &errorcode); break; }
+        case OBJ_SESSION: { MPI_Session s = (MPI_Session)handle; ((MPI_Session_errhandler_function *)fn)(&s, &errorcode); break; }
+    }
+    return MPI_SUCCESS;
+}
+
+int MPI_Errhandler_free(MPI_Errhandler *errhandler) {
+    if (!errhandler) return MPI_ERR_ARG;
+    if (!errhandler_is_predefined(*errhandler)) {
+        if (!errhandler_entry(*errhandler)) return MPI_ERR_ERRHANDLER;
+        errhandler_release(*errhandler);
+    }
+    *errhandler = MPI_ERRHANDLER_NULL;
+    return MPI_SUCCESS;
+}
+
+/* Sessions: entry i is the session SESSION_OFFSET + i, live from MPI_Session_init to
+ * MPI_Session_finalize. */
+#define SESSION_OFFSET HANDLE_OFFSET
+static unsigned char *sessions_live = NULL;
+static int num_sessions = 0, sessions_cap = 0;
+static int session_valid(MPI_Session session) {
+    intptr_t i = (intptr_t)session - SESSION_OFFSET;
+    return i >= 0 && i < num_sessions && sessions_live[i];
+}
+#define CHECK_SESSION(session) do { if (!session_valid(session)) return MPI_ERR_SESSION; } while (0)
+
+/* The two process sets every implementation provides; both hold the one process. */
+#define NUM_PSETS 2
+static const char *const psets[NUM_PSETS] = {"mpi://WORLD", "mpi://SELF"};
+static int is_pset(const char *name) {
+    for (int i = 0; i < NUM_PSETS; i++)
+        if (strcmp(name, psets[i]) == 0) return 1;
+    return 0;
+}
+
+/* A new communicator made from parent, or MPI_COMM_NULL if every id is in use. It inherits
+ * the error handler of parent (Section 9.3.1). */
+static MPI_Comm comm_new(MPI_Comm parent) {
+    int cid = find_free_comm_id();
+    if (cid < 0) return MPI_COMM_NULL;
+    errhandler_inherit(OBJ_COMM, (intptr_t)cid, (intptr_t)parent);
+    return (MPI_Comm)(intptr_t)cid;
+}
+
+/* MPI_Comm_create_from_group and MPI_Intercomm_create_from_groups: a new communicator with
+ * the error handler e. */
+static int comm_from_group(MPI_Group group, MPI_Errhandler e, MPI_Comm *newcomm) {
+    if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
+    if (!newcomm) return MPI_ERR_ARG;
+    int err = errhandler_check(OBJ_COMM, e);
+    if (err != MPI_SUCCESS) return err;
+    int cid = find_free_comm_id();
+    if (cid < 0) return MPI_ERR_INTERN;
+    errhandler_detach(OBJ_COMM, (intptr_t)cid);
+    if (errhandler_attach(OBJ_COMM, (intptr_t)cid, e) != MPI_SUCCESS) { comm_active[cid] = 0; return MPI_ERR_NO_MEM; }
+    *newcomm = (MPI_Comm)(intptr_t)cid;
+    return MPI_SUCCESS;
+}
+
+/* Create a communicator from parent with topology t, which it takes ownership of. */
+static int create_topo_comm(MPI_Comm parent, struct comm_topo *t, MPI_Comm *newcomm) {
+    MPI_Comm c = comm_new(parent);
+    if (c == MPI_COMM_NULL) { topo_free(t); return MPI_ERR_INTERN; }
+    set_comm_topology(comm_index(c), t);
+    *newcomm = c;
+    return MPI_SUCCESS;
 }
 
 /* --- Datatypes --- */
@@ -1702,9 +2093,6 @@ int MPI_Abort(MPI_Comm comm, int errorcode) { exit(errorcode); return MPI_SUCCES
 int MPI_Accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
 
-int MPI_Add_error_class(int *errorclass) { if(errorclass)*errorclass=100; return MPI_SUCCESS; }
-int MPI_Add_error_code(int errorclass, int *errorcode) { if(errorcode)*errorcode=1000; return MPI_SUCCESS; }
-int MPI_Add_error_string(int errorcode, const char *string) { return MPI_SUCCESS; }
 int MPI_Alloc_mem(MPI_Aint size, MPI_Info info, void *baseptr) { if(baseptr)*(void**)baseptr=malloc(size); return MPI_SUCCESS; }
 
 int MPI_Allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Gather(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, comm); }
@@ -1797,7 +2185,7 @@ int MPI_Cart_create(MPI_Comm comm_old, int ndims, const int dims[], const int pe
     t->kind = MPI_CART;
     t->ndims = ndims;
     for (int d = 0; d < ndims; d++) t->periods[d] = periods[d] != 0;
-    return create_topo_comm(t, comm_cart);
+    return create_topo_comm(comm_old, t, comm_cart);
 }
 int MPI_Cart_get(MPI_Comm comm, int maxdims, int dims[], int periods[], int coords[]) {
     const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
@@ -1853,7 +2241,7 @@ int MPI_Cart_sub(MPI_Comm comm, const int remain_dims[], MPI_Comm *newcomm) {
         sub->periods[sub->ndims] = t->periods[d];
         sub->ndims++;
     }
-    return create_topo_comm(sub, newcomm);
+    return create_topo_comm(comm, sub, newcomm);
 }
 int MPI_Cartdim_get(MPI_Comm comm, int *ndims) {
     const struct comm_topo *t = comm_topology_of_kind(comm, MPI_CART);
@@ -1866,13 +2254,28 @@ int MPI_Close_port(const char *port_name) { return MPI_SUCCESS; }
 int MPI_Comm_accept(const char *port_name, MPI_Info info, int root, MPI_Comm comm, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
 int MPI_Comm_attach_buffer(MPI_Comm comm, void *buffer, int size) { return MPI_SUCCESS; }
 int MPI_Comm_attach_buffer_c(MPI_Comm comm, void *buffer, MPI_Count size) { return MPI_SUCCESS; }
-int MPI_Comm_call_errhandler(MPI_Comm comm, int errorcode) { return MPI_SUCCESS; }
-int MPI_Comm_compare(MPI_Comm comm1, MPI_Comm comm2, int *result) { if(result) { if(comm1==MPI_COMM_NULL||comm2==MPI_COMM_NULL)*result=MPI_UNEQUAL; else if(comm1==comm2)*result=MPI_IDENT; else *result=MPI_CONGRUENT; } return MPI_SUCCESS; }
+int MPI_Comm_call_errhandler(MPI_Comm comm, int errorcode) { CHECK_COMM(comm); return errhandler_call(OBJ_COMM, (intptr_t)comm, errorcode); }
+int MPI_Comm_compare(MPI_Comm comm1, MPI_Comm comm2, int *result) { CHECK_COMM(comm1); CHECK_COMM(comm2); if (!result) return MPI_ERR_ARG; *result = comm1 == comm2 ? MPI_IDENT : MPI_CONGRUENT; return MPI_SUCCESS; }
 int MPI_Comm_connect(const char *port_name, MPI_Info info, int root, MPI_Comm comm, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Comm_create(MPI_Comm comm, MPI_Group group, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Comm_create_errhandler(MPI_Comm_errhandler_function *comm_errhandler_fn, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=(MPI_Errhandler)(intptr_t)next_errhandler++; return MPI_SUCCESS; }
-int MPI_Comm_create_from_group(MPI_Group group, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Comm_create_group(MPI_Comm comm, MPI_Group group, int tag, MPI_Comm *newcomm) { if(newcomm)*newcomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
+int MPI_Comm_create(MPI_Comm comm, MPI_Group group, MPI_Comm *newcomm) {
+    CHECK_COMM(comm);
+    if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
+    if (!newcomm) return MPI_ERR_ARG;
+    /* The process belongs to every group except MPI_GROUP_EMPTY. */
+    if (group == MPI_GROUP_EMPTY) { *newcomm = MPI_COMM_NULL; return MPI_SUCCESS; }
+    *newcomm = comm_new(comm);
+    return *newcomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
+}
+int MPI_Comm_create_errhandler(MPI_Comm_errhandler_function *comm_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_COMM, (void (*)(void))comm_errhandler_fn, errhandler); }
+int MPI_Comm_create_from_group(MPI_Group group, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newcomm) { return comm_from_group(group, errhandler, newcomm); }
+int MPI_Comm_create_group(MPI_Comm comm, MPI_Group group, int tag, MPI_Comm *newcomm) {
+    CHECK_COMM(comm);
+    if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP;
+    if (!newcomm) return MPI_ERR_ARG;
+    if (group == MPI_GROUP_EMPTY) { *newcomm = MPI_COMM_NULL; return MPI_SUCCESS; }
+    *newcomm = comm_new(comm);
+    return *newcomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
+}
 int MPI_Comm_create_keyval(MPI_Comm_copy_attr_function *comm_copy_attr_fn, MPI_Comm_delete_attr_function *comm_delete_attr_fn, int *comm_keyval, void *extra_state) {
     if (!comm_keyval) return MPI_ERR_ARG;
     struct keyval *kv = keyval_create(OBJ_COMM, comm_keyval, extra_state);
@@ -1890,20 +2293,23 @@ int MPI_Comm_delete_attr(MPI_Comm comm, int comm_keyval) {
 }
 int MPI_Comm_detach_buffer(MPI_Comm comm, void *buffer_addr, int *size) { if(size)*size=0; return MPI_SUCCESS; }
 int MPI_Comm_detach_buffer_c(MPI_Comm comm, void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
-int MPI_Comm_disconnect(MPI_Comm *comm) { if(comm)*comm=MPI_COMM_NULL; return MPI_SUCCESS; }
+int MPI_Comm_disconnect(MPI_Comm *comm) { return MPI_Comm_free(comm); }
 
 int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
-    if (!newcomm) return MPI_SUCCESS;
+    CHECK_COMM(comm);
+    if (!newcomm) return MPI_ERR_ARG;
     /* The duplicate keeps the topology of comm. */
     const struct comm_topo *t = comm_topology(comm);
     struct comm_topo *copy = NULL;
     if (t && !(copy = topo_dup(t))) return MPI_ERR_NO_MEM;
-    int new_cid = find_free_comm_id();
-    if (new_cid < 0) { topo_free(copy); return MPI_ERR_INTERN; }
-    *newcomm = (MPI_Comm)(intptr_t)new_cid;
+    MPI_Comm c = comm_new(comm);
+    if (c == MPI_COMM_NULL) { topo_free(copy); return MPI_ERR_INTERN; }
+    int new_cid = comm_index(c);
+    *newcomm = c;
     set_comm_topology(new_cid, copy);
     int err = attr_copy_all(OBJ_COMM, (intptr_t)comm, (intptr_t)*newcomm);
     if (err != MPI_SUCCESS) {
+        errhandler_detach(OBJ_COMM, (intptr_t)c);
         comm_active[new_cid] = 0;
         set_comm_topology(new_cid, NULL);
         *newcomm = MPI_COMM_NULL;
@@ -1912,8 +2318,11 @@ int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
 }
 int MPI_Comm_dup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm) { return MPI_Comm_dup(comm, newcomm); }
 int MPI_Comm_flush_buffer(MPI_Comm comm) { return MPI_SUCCESS; }
+/* MPI_COMM_NULL, a freed communicator, MPI_COMM_WORLD and MPI_COMM_SELF give
+ * MPI_ERR_COMM. */
 int MPI_Comm_free(MPI_Comm *comm) {
-    if (!comm || *comm == MPI_COMM_NULL) return MPI_SUCCESS;
+    if (!comm) return MPI_ERR_ARG;
+    if (!comm_valid(*comm) || *comm == MPI_COMM_WORLD || *comm == MPI_COMM_SELF) return MPI_ERR_COMM;
     int c = (int)(intptr_t)*comm;
     /* The attribute delete callbacks run first, because the communicator, including its
      * topology, must stay valid inside them. If one fails, the communicator is not freed. */
@@ -1921,6 +2330,7 @@ int MPI_Comm_free(MPI_Comm *comm) {
     if (err != MPI_SUCCESS) return err;
     if (c >= 0 && c < MAX_COMM_IDS) { comm_active[c] = 0; set_comm_topology(c, NULL); }
     drop_object_name(OBJ_COMM, (intptr_t)*comm);
+    errhandler_detach(OBJ_COMM, (intptr_t)*comm);
     *comm = MPI_COMM_NULL;
     return MPI_SUCCESS;
 }
@@ -1928,19 +2338,20 @@ int MPI_Comm_free_keyval(int *comm_keyval) { return keyval_free(OBJ_COMM, comm_k
 int MPI_Comm_get_attr(MPI_Comm comm, int comm_keyval, void *attribute_val, int *flag) {
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
     if (!attribute_val || !flag) return MPI_ERR_ARG;
-    /* The predefined attributes of Section 9.1.2, and the deprecated MPI_HOST. MPI_APPNUM
-     * and MPI_UNIVERSE_SIZE (Section 11.10) are optional and not set. MPI_LASTUSEDCODE
-     * (Section 9.5) is not set yet. */
+    /* The predefined attributes of Section 9.1.2, the deprecated MPI_HOST, and
+     * MPI_LASTUSEDCODE (Section 9.5), which only MPI_COMM_WORLD has. MPI_APPNUM and
+     * MPI_UNIVERSE_SIZE (Section 11.10) are optional and not set. */
     static int tag_ub = 32767, host = MPI_PROC_NULL, io = MPI_ANY_SOURCE, wtime_is_global = 1;
     int *predefined = comm_keyval == MPI_TAG_UB          ? &tag_ub
                     : comm_keyval == MPI_HOST            ? &host
                     : comm_keyval == MPI_IO              ? &io
-                    : comm_keyval == MPI_WTIME_IS_GLOBAL ? &wtime_is_global : NULL;
+                    : comm_keyval == MPI_WTIME_IS_GLOBAL ? &wtime_is_global
+                    : comm_keyval == MPI_LASTUSEDCODE && comm == MPI_COMM_WORLD ? &last_used_code : NULL;
     if (predefined) { *(void **)attribute_val = predefined; *flag = 1; return MPI_SUCCESS; }
     if (comm_keyval == MPI_APPNUM || comm_keyval == MPI_LASTUSEDCODE || comm_keyval == MPI_UNIVERSE_SIZE) { *flag = 0; return MPI_SUCCESS; }
     return attr_get(OBJ_COMM, (intptr_t)comm, comm_keyval, attribute_val, flag);
 }
-int MPI_Comm_get_errhandler(MPI_Comm comm, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
+int MPI_Comm_get_errhandler(MPI_Comm comm, MPI_Errhandler *errhandler) { CHECK_COMM(comm); return errhandler_get(OBJ_COMM, (intptr_t)comm, errhandler); }
 int MPI_Comm_get_info(MPI_Comm comm, MPI_Info *info_used) { return comm == MPI_COMM_NULL ? MPI_ERR_COMM : no_hints_in_use(info_used); }
 int MPI_Comm_get_name(MPI_Comm comm, char *comm_name, int *resultlen) {
     const char *default_name = comm == MPI_COMM_WORLD ? "MPI_COMM_WORLD"
@@ -1949,24 +2360,24 @@ int MPI_Comm_get_name(MPI_Comm comm, char *comm_name, int *resultlen) {
     return get_object_name(OBJ_COMM, (intptr_t)comm, default_name, comm_name, resultlen);
 }
 int MPI_Comm_get_parent(MPI_Comm *parent) { if(parent)*parent=MPI_COMM_NULL; return MPI_SUCCESS; }
-int MPI_Comm_group(MPI_Comm comm, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
+int MPI_Comm_group(MPI_Comm comm, MPI_Group *group) { CHECK_COMM(comm); if (!group) return MPI_ERR_ARG; *group = (MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *newcomm, MPI_Request *request) { int err=MPI_Comm_dup(comm,newcomm); if(request)*request=MPI_REQUEST_NULL; return err; }
 int MPI_Comm_idup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm, MPI_Request *request) { return MPI_Comm_idup(comm,newcomm,request); }
 int MPI_Comm_iflush_buffer(MPI_Comm comm, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 int MPI_Comm_join(int fd, MPI_Comm *intercomm) { if(intercomm)*intercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Comm_rank(MPI_Comm comm, int *rank) { if(rank)*rank=0; return MPI_SUCCESS; }
-int MPI_Comm_remote_group(MPI_Comm comm, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
-int MPI_Comm_remote_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI_SUCCESS; }
+int MPI_Comm_rank(MPI_Comm comm, int *rank) { CHECK_COMM(comm); if (!rank) return MPI_ERR_ARG; *rank = 0; return MPI_SUCCESS; }
+int MPI_Comm_remote_group(MPI_Comm comm, MPI_Group *group) { CHECK_COMM(comm); if (!group) return MPI_ERR_ARG; *group = (MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
+int MPI_Comm_remote_size(MPI_Comm comm, int *size) { CHECK_COMM(comm); if (!size) return MPI_ERR_ARG; *size = 1; return MPI_SUCCESS; }
 int MPI_Comm_set_attr(MPI_Comm comm, int comm_keyval, void *attribute_val) {
     return comm == MPI_COMM_NULL ? MPI_ERR_COMM : attr_set(OBJ_COMM, (intptr_t)comm, comm_keyval, attribute_val);
 }
-int MPI_Comm_set_errhandler(MPI_Comm comm, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
+int MPI_Comm_set_errhandler(MPI_Comm comm, MPI_Errhandler errhandler) { CHECK_COMM(comm); return errhandler_set(OBJ_COMM, (intptr_t)comm, errhandler); }
 int MPI_Comm_set_info(MPI_Comm comm, MPI_Info info) { return MPI_SUCCESS; }
 int MPI_Comm_set_name(MPI_Comm comm, const char *comm_name) {
     if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
     return set_object_name(OBJ_COMM, (intptr_t)comm, comm_name);
 }
-int MPI_Comm_size(MPI_Comm comm, int *size) { if(size)*size=1; return MPI_SUCCESS; }
+int MPI_Comm_size(MPI_Comm comm, int *size) { CHECK_COMM(comm); if (!size) return MPI_ERR_ARG; *size = 1; return MPI_SUCCESS; }
 /* The stub has one process and no process manager, so it cannot start processes. Spawning
  * fails with MPI_ERR_SPAWN, as in an MPI run without a process manager, and every entry of
  * array_of_errcodes reports the failure. Invalid arguments still give their own error class.
@@ -1995,7 +2406,13 @@ int MPI_Comm_spawn_multiple(int count, char *array_of_commands[], char **array_o
     }
     return spawn_fails(nprocs, intercomm, array_of_errcodes);
 }
-int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *newcomm) { if(newcomm)*newcomm=(color==MPI_UNDEFINED)?MPI_COMM_NULL:(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
+int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *newcomm) {
+    CHECK_COMM(comm);
+    if (!newcomm) return MPI_ERR_ARG;
+    if (color == MPI_UNDEFINED) { *newcomm = MPI_COMM_NULL; return MPI_SUCCESS; }
+    *newcomm = comm_new(comm);
+    return *newcomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
+}
 /* With one process, a split either gives a communicator of that process or MPI_COMM_NULL.
  * The rules follow MPI-5.0 Section 7.4.2:
  * - MPI_COMM_TYPE_SHARED: the process shares memory with itself.
@@ -2007,6 +2424,7 @@ int MPI_Comm_split(MPI_Comm comm, int color, int key, MPI_Comm *newcomm) { if(ne
  * - MPI_COMM_TYPE_HW_UNGUIDED: the new group must be a strict subset of the old one, and a
  *   group of one process has none. */
 int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, MPI_Comm *newcomm) {
+    CHECK_COMM(comm);
     if (!newcomm) return MPI_ERR_ARG;
     int member;
     switch (split_type) {
@@ -2028,10 +2446,11 @@ int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, M
         default:
             return MPI_ERR_ARG;
     }
-    *newcomm = member ? (MPI_Comm)(intptr_t)allocate_comm_id() : MPI_COMM_NULL;
-    return MPI_SUCCESS;
+    if (!member) { *newcomm = MPI_COMM_NULL; return MPI_SUCCESS; }
+    *newcomm = comm_new(comm);
+    return *newcomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
 }
-int MPI_Comm_test_inter(MPI_Comm comm, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
+int MPI_Comm_test_inter(MPI_Comm comm, int *flag) { CHECK_COMM(comm); if (!flag) return MPI_ERR_ARG; *flag = 0; return MPI_SUCCESS; }
 
 int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Win win) { return MPI_SUCCESS; }
 /* Search for the most balanced way to write rest as a product of the m factors f[k..m-1],
@@ -2132,7 +2551,7 @@ int MPI_Dist_graph_create(MPI_Comm comm_old, int n, const int sources[], const i
     if (ok && t->weighted && weights != MPI_WEIGHTS_EMPTY)
         ok = copy_ints(&t->sourceweights, weights, nedges) && copy_ints(&t->destweights, weights, nedges);
     if (!ok) { topo_free(t); return MPI_ERR_NO_MEM; }
-    return create_topo_comm(t, comm_dist_graph);
+    return create_topo_comm(comm_old, t, comm_dist_graph);
 }
 int MPI_Dist_graph_create_adjacent(MPI_Comm comm_old, int indegree, const int sources[], const int sourceweights[], int outdegree, const int destinations[], const int destweights[], MPI_Info info, int reorder, MPI_Comm *comm_dist_graph) {
     if (!comm_dist_graph || indegree < 0 || outdegree < 0) return MPI_ERR_ARG;
@@ -2150,7 +2569,7 @@ int MPI_Dist_graph_create_adjacent(MPI_Comm comm_old, int indegree, const int so
         if (ok && destweights != MPI_WEIGHTS_EMPTY) ok = copy_ints(&t->destweights, destweights, outdegree);
     }
     if (!ok) { topo_free(t); return MPI_ERR_NO_MEM; }
-    return create_topo_comm(t, comm_dist_graph);
+    return create_topo_comm(comm_old, t, comm_dist_graph);
 }
 int MPI_Dist_graph_neighbors(MPI_Comm comm, int maxindegree, int sources[], int sourceweights[], int maxoutdegree, int destinations[], int destweights[]) {
     const struct comm_topo *t = comm_topology_of_kind(comm, MPI_DIST_GRAPH);
@@ -2176,9 +2595,6 @@ int MPI_Dist_graph_neighbors_count(MPI_Comm comm, int *indegree, int *outdegree,
     return MPI_SUCCESS;
 }
 
-int MPI_Errhandler_free(MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
-int MPI_Error_class(int errorcode, int *errorclass) { if(errorclass)*errorclass=errorcode; return MPI_SUCCESS; }
-int MPI_Error_string(int errorcode, char *string, int *resultlen) { const char *msg="MPI_STUB_ERROR"; if(string)strncpy(string,msg,MPI_MAX_ERROR_STRING); if(resultlen)*resultlen=strlen(msg); return MPI_SUCCESS; }
 
 int MPI_Exscan(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_SUCCESS; }
 int MPI_Exscan_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_SUCCESS; }
@@ -2186,15 +2602,28 @@ int MPI_Exscan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype 
 int MPI_Exscan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Fetch_and_op(const void *origin_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
 
-int MPI_File_call_errhandler(MPI_File fh, int errorcode) { return MPI_SUCCESS; }
-int MPI_File_close(MPI_File *fh) { if(fh&&*fh!=MPI_FILE_NULL){ int fd=(int)(intptr_t)*fh-FILE_HANDLE_OFFSET; close(fd); *fh=MPI_FILE_NULL; } return MPI_SUCCESS; }
-int MPI_File_create_errhandler(MPI_File_errhandler_function *file_errhandler_fn, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=(MPI_Errhandler)(intptr_t)next_errhandler++; return MPI_SUCCESS; }
+int MPI_File_call_errhandler(MPI_File fh, int errorcode) { return errhandler_call(OBJ_FILE, (intptr_t)fh, errorcode); }
+int MPI_File_close(MPI_File *fh) {
+    if (!fh) return MPI_ERR_ARG;
+    if (*fh == MPI_FILE_NULL) return MPI_ERR_FILE;
+    close((int)(intptr_t)*fh - FILE_HANDLE_OFFSET);
+    errhandler_detach(OBJ_FILE, (intptr_t)*fh);
+    *fh = MPI_FILE_NULL;
+    return MPI_SUCCESS;
+}
+int MPI_File_create_errhandler(MPI_File_errhandler_function *file_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_FILE, (void (*)(void))file_errhandler_fn, errhandler); }
 int MPI_File_delete(const char *filename, MPI_Info info) { unlink(filename); return MPI_SUCCESS; }
 int MPI_File_get_amode(MPI_File fh, int *amode) { if(amode)*amode=0; return MPI_SUCCESS; }
 int MPI_File_get_atomicity(MPI_File fh, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
 int MPI_File_get_byte_offset(MPI_File fh, MPI_Offset offset, MPI_Offset *disp) { if(disp)*disp=offset; return MPI_SUCCESS; }
-int MPI_File_get_errhandler(MPI_File file, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
-int MPI_File_get_group(MPI_File fh, MPI_Group *group) { if(group)*group=MPI_GROUP_NULL; return MPI_SUCCESS; }
+int MPI_File_get_errhandler(MPI_File file, MPI_Errhandler *errhandler) { return errhandler_get(OBJ_FILE, (intptr_t)file, errhandler); }
+/* The group of the communicator the file was opened with, which holds the one process. */
+int MPI_File_get_group(MPI_File fh, MPI_Group *group) {
+    if (fh == MPI_FILE_NULL) return MPI_ERR_FILE;
+    if (!group) return MPI_ERR_ARG;
+    *group = (MPI_Group)(intptr_t)next_group_id++;
+    return MPI_SUCCESS;
+}
 int MPI_File_get_info(MPI_File fh, MPI_Info *info_used) { return fh == MPI_FILE_NULL ? MPI_ERR_FILE : no_hints_in_use(info_used); }
 int MPI_File_get_position(MPI_File fh, MPI_Offset *offset) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(offset)*offset=lseek(fd,0,SEEK_CUR); return MPI_SUCCESS; }
 int MPI_File_get_position_shared(MPI_File fh, MPI_Offset *offset) { return MPI_File_get_position(fh,offset); }
@@ -2228,6 +2657,8 @@ int MPI_File_open(MPI_Comm comm, const char *filename, int amode, MPI_Info info,
     if(amode&MPI_MODE_CREATE)flags|=O_CREAT; if(amode&MPI_MODE_EXCL)flags|=O_EXCL; if(amode&MPI_MODE_APPEND)flags|=O_APPEND;
     int fd = open(filename, flags, 0666); if(fd<0)return MPI_ERR_IO;
     if(fd<MAX_FD) { file_views[fd]=0; file_etypes[fd]=1; file_view_lbs[fd]=0; file_view_true_lbs[fd]=0; }
+    /* A new file gets the default file error handler, the one of MPI_FILE_NULL (Section 14.7). */
+    errhandler_inherit(OBJ_FILE, (intptr_t)(fd + FILE_HANDLE_OFFSET), (intptr_t)MPI_FILE_NULL);
     if(fh)*fh=(MPI_File)(intptr_t)(fd+FILE_HANDLE_OFFSET); return MPI_SUCCESS;
 }
 int MPI_File_preallocate(MPI_File fh, MPI_Offset size) { return MPI_File_set_size(fh, size); }
@@ -2283,7 +2714,7 @@ int MPI_File_read_shared_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype
 int MPI_File_seek(MPI_File fh, MPI_Offset offset, int whence) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; lseek(fd,offset,whence); return MPI_SUCCESS; }
 int MPI_File_seek_shared(MPI_File fh, MPI_Offset offset, int whence) { return MPI_File_seek(fh,offset,whence); }
 int MPI_File_set_atomicity(MPI_File fh, int flag) { return MPI_SUCCESS; }
-int MPI_File_set_errhandler(MPI_File file, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
+int MPI_File_set_errhandler(MPI_File file, MPI_Errhandler errhandler) { return errhandler_set(OBJ_FILE, (intptr_t)file, errhandler); }
 int MPI_File_set_info(MPI_File fh, MPI_Info info) { return MPI_SUCCESS; }
 int MPI_File_set_size(MPI_File fh, MPI_Offset size) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(ftruncate(fd,size)!=0)return MPI_ERR_IO; return MPI_SUCCESS; }
 int MPI_File_set_view(MPI_File fh, MPI_Offset disp, MPI_Datatype etype, MPI_Datatype filetype, const char *datarep, MPI_Info info) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(fd>=0&&fd<MAX_FD){ file_views[fd]=disp; size_t etsz=get_type_size(etype); file_etypes[fd]=etsz>0?etsz:1; file_view_true_lbs[fd]=get_type_true_lb(filetype); } lseek(fd,disp+file_view_true_lbs[fd],SEEK_SET); return MPI_SUCCESS; }
@@ -2398,7 +2829,7 @@ int MPI_Graph_create(MPI_Comm comm_old, int nnodes, const int indx[], const int 
     t->kind = MPI_GRAPH;
     t->nnodes = nnodes;
     t->nedges = nedges;
-    return create_topo_comm(t, comm_graph);
+    return create_topo_comm(comm_old, t, comm_graph);
 }
 int MPI_Graph_get(MPI_Comm comm, int maxindex, int maxedges, int indx[], int edges[]) {
     const struct comm_topo *t = comm_topology_of_kind(comm, MPI_GRAPH);
@@ -2437,17 +2868,29 @@ int MPI_Graphdims_get(MPI_Comm comm, int *nnodes, int *nedges) {
 int MPI_Grequest_complete(MPI_Request request) { return MPI_SUCCESS; }
 int MPI_Grequest_start(MPI_Grequest_query_function *query_fn, MPI_Grequest_free_function *free_fn, MPI_Grequest_cancel_function *cancel_fn, void *extra_state, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
 
-int MPI_Group_compare(MPI_Group group1, MPI_Group group2, int *result) { if(result) { if(group1==MPI_GROUP_NULL||group2==MPI_GROUP_NULL)*result=MPI_UNEQUAL; else if(group1==MPI_GROUP_EMPTY||group2==MPI_GROUP_EMPTY)*result=(group1==group2)?MPI_IDENT:MPI_UNEQUAL; else *result=MPI_IDENT; } return MPI_SUCCESS; }
+int MPI_Group_compare(MPI_Group group1, MPI_Group group2, int *result) {
+    if (group1 == MPI_GROUP_NULL || group2 == MPI_GROUP_NULL) return MPI_ERR_GROUP;
+    if (!result) return MPI_ERR_ARG;
+    if (group1 == MPI_GROUP_EMPTY || group2 == MPI_GROUP_EMPTY) *result = group1 == group2 ? MPI_IDENT : MPI_UNEQUAL;
+    else *result = MPI_IDENT;
+    return MPI_SUCCESS;
+}
 int MPI_Group_difference(MPI_Group group1, MPI_Group group2, MPI_Group *newgroup) { if(newgroup)*newgroup=MPI_GROUP_EMPTY; return MPI_SUCCESS; }
 int MPI_Group_excl(MPI_Group group, int n, const int ranks[], MPI_Group *newgroup) { if(newgroup)*newgroup=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Group_free(MPI_Group *group) { if(group)*group=MPI_GROUP_NULL; return MPI_SUCCESS; }
-int MPI_Group_from_session_pset(MPI_Session session, const char *pset_name, MPI_Group *newgroup) { if(newgroup)*newgroup=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
+int MPI_Group_from_session_pset(MPI_Session session, const char *pset_name, MPI_Group *newgroup) {
+    CHECK_SESSION(session);
+    if (!pset_name || !newgroup) return MPI_ERR_ARG;
+    if (!is_pset(pset_name)) return MPI_ERR_ARG;
+    *newgroup = (MPI_Group)(intptr_t)next_group_id++;
+    return MPI_SUCCESS;
+}
 int MPI_Group_incl(MPI_Group group, int n, const int ranks[], MPI_Group *newgroup) { if(newgroup)*newgroup=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Group_intersection(MPI_Group group1, MPI_Group group2, MPI_Group *newgroup) { if(newgroup)*newgroup=group1; return MPI_SUCCESS; }
 int MPI_Group_range_excl(MPI_Group group, int n, int ranges[][3], MPI_Group *newgroup) { if(newgroup)*newgroup=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Group_range_incl(MPI_Group group, int n, int ranges[][3], MPI_Group *newgroup) { if(newgroup)*newgroup=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
-int MPI_Group_rank(MPI_Group group, int *rank) { if(rank)*rank=0; return MPI_SUCCESS; }
-int MPI_Group_size(MPI_Group group, int *size) { if(size)*size=1; return MPI_SUCCESS; }
+int MPI_Group_rank(MPI_Group group, int *rank) { if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP; if (!rank) return MPI_ERR_ARG; *rank = 0; return MPI_SUCCESS; }
+int MPI_Group_size(MPI_Group group, int *size) { if (group == MPI_GROUP_NULL) return MPI_ERR_GROUP; if (!size) return MPI_ERR_ARG; *size = 1; return MPI_SUCCESS; }
 int MPI_Group_translate_ranks(MPI_Group group1, int n, const int ranks1[], MPI_Group group2, int ranks2[]) { if(ranks1&&ranks2)for(int i=0;i<n;i++)ranks2[i]=ranks1[i]; return MPI_SUCCESS; }
 int MPI_Group_union(MPI_Group group1, MPI_Group group2, MPI_Group *newgroup) { if(newgroup)*newgroup=group1; return MPI_SUCCESS; }
 
@@ -2675,9 +3118,20 @@ int MPI_Init_thread(int *argc, char ***argv, int required, int *provided) {
 }
 int MPI_Initialized(int *flag) { if(flag)*flag=mpi_is_initialized; return MPI_SUCCESS; }
 
-int MPI_Intercomm_create(MPI_Comm local_comm, int local_leader, MPI_Comm peer_comm, int remote_leader, int tag, MPI_Comm *newintercomm) { if(newintercomm)*newintercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Intercomm_create_from_groups(MPI_Group local_group, int local_leader, MPI_Group remote_group, int remote_leader, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newintercomm) { if(newintercomm)*newintercomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
-int MPI_Intercomm_merge(MPI_Comm intercomm, int high, MPI_Comm *newintracomm) { if(newintracomm)*newintracomm=(MPI_Comm)(intptr_t)allocate_comm_id(); return MPI_SUCCESS; }
+int MPI_Intercomm_create(MPI_Comm local_comm, int local_leader, MPI_Comm peer_comm, int remote_leader, int tag, MPI_Comm *newintercomm) {
+    CHECK_COMM(local_comm);
+    if (!newintercomm) return MPI_ERR_ARG;
+    /* The new inter-communicator inherits the error handler of local_comm (Section 7.6.2). */
+    *newintercomm = comm_new(local_comm);
+    return *newintercomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
+}
+int MPI_Intercomm_create_from_groups(MPI_Group local_group, int local_leader, MPI_Group remote_group, int remote_leader, const char *stringtag, MPI_Info info, MPI_Errhandler errhandler, MPI_Comm *newintercomm) { if (remote_group == MPI_GROUP_NULL) return MPI_ERR_GROUP; return comm_from_group(local_group, errhandler, newintercomm); }
+int MPI_Intercomm_merge(MPI_Comm intercomm, int high, MPI_Comm *newintracomm) {
+    CHECK_COMM(intercomm);
+    if (!newintracomm) return MPI_ERR_ARG;
+    *newintracomm = comm_new(intercomm);
+    return *newintracomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
+}
 
 int MPI_Iprobe(int source, int tag, MPI_Comm comm, int *flag, MPI_Status *status) {
     int err = p2p_check(comm, 0, source, tag, 1);
@@ -2906,7 +3360,13 @@ int MPI_Neighbor_alltoallw_init_c(const void *sendbuf, const MPI_Count sendcount
 int MPI_Op_commutative(MPI_Op op, int *commute) { if(commute)*commute=1; return MPI_SUCCESS; }
 int MPI_Op_create(MPI_User_function *user_fn, int commute, MPI_Op *op) { if(op)*op=(MPI_Op)(intptr_t)next_op_id++; return MPI_SUCCESS; }
 int MPI_Op_create_c(MPI_User_function_c *user_fn, int commute, MPI_Op *op) { if(op)*op=(MPI_Op)(intptr_t)next_op_id++; return MPI_SUCCESS; }
-int MPI_Op_free(MPI_Op *op) { if(op)*op=MPI_OP_NULL; return MPI_SUCCESS; }
+int MPI_Op_free(MPI_Op *op) {
+    if (!op) return MPI_ERR_ARG;
+    /* MPI_Op_free frees only user-defined operations (Section 6.9.5). */
+    if ((intptr_t)*op < HANDLE_OFFSET) return MPI_ERR_OP;
+    *op = MPI_OP_NULL;
+    return MPI_SUCCESS;
+}
 int MPI_Open_port(MPI_Info info, char *port_name) { return MPI_SUCCESS; }
 
 /* Pack or unpack count copies of datatype at buf, at *position of packed, which holds
@@ -3057,9 +3517,6 @@ int MPI_Reduce_scatter_init_c(const void *sendbuf, void *recvbuf, const MPI_Coun
 
 int MPI_Register_datarep(const char *datarep, MPI_Datarep_conversion_function *read_conversion_fn, MPI_Datarep_conversion_function *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Register_datarep_c(const char *datarep, MPI_Datarep_conversion_function_c *read_conversion_fn, MPI_Datarep_conversion_function_c *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
-int MPI_Remove_error_class(int errorclass) { return MPI_SUCCESS; }
-int MPI_Remove_error_code(int errorcode) { return MPI_SUCCESS; }
-int MPI_Remove_error_string(int errorcode) { return MPI_SUCCESS; }
 int MPI_Request_free(MPI_Request *request) {
     if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
     PersistReq *pr = persist_of(*request);
@@ -3189,29 +3646,64 @@ int MPI_Sendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, in
 
 int MPI_Session_attach_buffer(MPI_Session session, void *buffer, int size) { return MPI_SUCCESS; }
 int MPI_Session_attach_buffer_c(MPI_Session session, void *buffer, MPI_Count size) { return MPI_SUCCESS; }
-int MPI_Session_call_errhandler(MPI_Session session, int errorcode) { return MPI_SUCCESS; }
-int MPI_Session_create_errhandler(MPI_Session_errhandler_function *session_errhandler_fn, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=(MPI_Errhandler)(intptr_t)next_errhandler++; return MPI_SUCCESS; }
+int MPI_Session_call_errhandler(MPI_Session session, int errorcode) { CHECK_SESSION(session); return errhandler_call(OBJ_SESSION, (intptr_t)session, errorcode); }
+int MPI_Session_create_errhandler(MPI_Session_errhandler_function *session_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_SESSION, (void (*)(void))session_errhandler_fn, errhandler); }
 int MPI_Session_detach_buffer(MPI_Session session, void *buffer_addr, int *size) { if(size)*size=0; return MPI_SUCCESS; }
 int MPI_Session_detach_buffer_c(MPI_Session session, void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
-int MPI_Session_finalize(MPI_Session *session) { if(session)*session=MPI_SESSION_NULL; return MPI_SUCCESS; }
+int MPI_Session_finalize(MPI_Session *session) {
+    if (!session) return MPI_ERR_ARG;
+    CHECK_SESSION(*session);
+    sessions_live[(intptr_t)*session - SESSION_OFFSET] = 0;
+    errhandler_detach(OBJ_SESSION, (intptr_t)*session);
+    *session = MPI_SESSION_NULL;
+    return MPI_SUCCESS;
+}
 int MPI_Session_flush_buffer(MPI_Session session) { return MPI_SUCCESS; }
-int MPI_Session_get_errhandler(MPI_Session session, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
-int MPI_Session_get_info(MPI_Session session, MPI_Info *info_used) { return session == MPI_SESSION_NULL ? MPI_ERR_SESSION : no_hints_in_use(info_used); }
-int MPI_Session_get_nth_pset(MPI_Session session, MPI_Info info, int n, int *pset_len, char *pset_name) { if(pset_len)*pset_len=0; return MPI_SUCCESS; }
-int MPI_Session_get_num_psets(MPI_Session session, MPI_Info info, int *npset_names) { if(npset_names)*npset_names=0; return MPI_SUCCESS; }
-/* The two process sets every implementation provides, "mpi://WORLD" and "mpi://SELF",
- * both hold the one process. MPI-5.0 Section 11.3.3 requires the key "mpi_size". */
+int MPI_Session_get_errhandler(MPI_Session session, MPI_Errhandler *errhandler) { CHECK_SESSION(session); return errhandler_get(OBJ_SESSION, (intptr_t)session, errhandler); }
+int MPI_Session_get_info(MPI_Session session, MPI_Info *info_used) { CHECK_SESSION(session); return no_hints_in_use(info_used); }
+int MPI_Session_get_nth_pset(MPI_Session session, MPI_Info info, int n, int *pset_len, char *pset_name) {
+    CHECK_SESSION(session);
+    if (!pset_len || n < 0 || n >= NUM_PSETS) return MPI_ERR_ARG;
+    /* pset_len counts the null character. If it is 0, only the length is returned;
+     * otherwise the name is truncated to fit (Section 11.3.3). */
+    int len = (int)strlen(psets[n]) + 1;
+    if (*pset_len > 0) {
+        if (!pset_name) return MPI_ERR_ARG;
+        int m = *pset_len < len ? *pset_len : len;
+        memcpy(pset_name, psets[n], (size_t)m - 1);
+        pset_name[m - 1] = '\0';
+    }
+    *pset_len = len;
+    return MPI_SUCCESS;
+}
+int MPI_Session_get_num_psets(MPI_Session session, MPI_Info info, int *npset_names) {
+    CHECK_SESSION(session);
+    if (!npset_names) return MPI_ERR_ARG;
+    *npset_names = NUM_PSETS;
+    return MPI_SUCCESS;
+}
+/* MPI-5.0 Section 11.3.3 requires the key "mpi_size". */
 int MPI_Session_get_pset_info(MPI_Session session, const char *pset_name, MPI_Info *info) {
-    if (session == MPI_SESSION_NULL) return MPI_ERR_SESSION;
+    CHECK_SESSION(session);
     if (!pset_name || !info) return MPI_ERR_ARG;
-    if (strcmp(pset_name, "mpi://WORLD") != 0 && strcmp(pset_name, "mpi://SELF") != 0) return MPI_ERR_ARG;
+    if (!is_pset(pset_name)) return MPI_ERR_ARG;
     const char *const keys[] = {"mpi_size"};
     const char *const values[] = {"1"};
     return info_new(info, 1, keys, values);
 }
 int MPI_Session_iflush_buffer(MPI_Session session, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Session_init(MPI_Info info, MPI_Errhandler errhandler, MPI_Session *session) { if(session)*session=(MPI_Session)(intptr_t)1; return MPI_SUCCESS; }
-int MPI_Session_set_errhandler(MPI_Session session, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
+int MPI_Session_init(MPI_Info info, MPI_Errhandler errhandler, MPI_Session *session) {
+    if (!session) return MPI_ERR_ARG;
+    int err = errhandler_check(OBJ_SESSION, errhandler);
+    if (err != MPI_SUCCESS) return err;
+    if (grow_array((void **)&sessions_live, &sessions_cap, num_sessions + 1, 1) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    MPI_Session s = (MPI_Session)(intptr_t)(SESSION_OFFSET + num_sessions);
+    if (errhandler_attach(OBJ_SESSION, (intptr_t)s, errhandler) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    sessions_live[num_sessions++] = 1;
+    *session = s;
+    return MPI_SUCCESS;
+}
+int MPI_Session_set_errhandler(MPI_Session session, MPI_Errhandler errhandler) { CHECK_SESSION(session); return errhandler_set(OBJ_SESSION, (intptr_t)session, errhandler); }
 
 int MPI_Ssend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Ssend_c(buf, count, datatype, dest, tag, comm); }
 int MPI_Ssend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) {
@@ -3326,6 +3818,7 @@ int MPI_Testsome(int incount, MPI_Request array_of_requests[], int *outcount, in
 }
 
 int MPI_Topo_test(MPI_Comm comm, int *status) {
+    CHECK_COMM(comm);
     const struct comm_topo *t = comm_topology(comm);
     if (status) *status = t ? t->kind : MPI_UNDEFINED;
     return MPI_SUCCESS;
@@ -4008,12 +4501,12 @@ int MPI_Win_allocate(MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm,
 int MPI_Win_allocate_shared_c(MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return MPI_Win_allocate_c(size, disp_unit, info, comm, baseptr, win); }
 int MPI_Win_allocate_shared(MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return MPI_Win_allocate_c(size, disp_unit, info, comm, baseptr, win); }
 int MPI_Win_attach(MPI_Win win, void *base, MPI_Aint size) { return MPI_SUCCESS; }
-int MPI_Win_call_errhandler(MPI_Win win, int errorcode) { return MPI_SUCCESS; }
+int MPI_Win_call_errhandler(MPI_Win win, int errorcode) { if (win == MPI_WIN_NULL) return MPI_ERR_WIN; return errhandler_call(OBJ_WIN, (intptr_t)win, errorcode); }
 int MPI_Win_complete(MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_create_c(void *base, MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { if(win)*win=(MPI_Win)(intptr_t)next_win_id++; return MPI_SUCCESS; }
 int MPI_Win_create_dynamic(MPI_Info info, MPI_Comm comm, MPI_Win *win) { if(win)*win=(MPI_Win)(intptr_t)next_win_id++; return MPI_SUCCESS; }
 int MPI_Win_create(void *base, MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { if(win)*win=(MPI_Win)(intptr_t)next_win_id++; return MPI_SUCCESS; }
-int MPI_Win_create_errhandler(MPI_Win_errhandler_function *win_errhandler_fn, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=(MPI_Errhandler)(intptr_t)next_errhandler++; return MPI_SUCCESS; }
+int MPI_Win_create_errhandler(MPI_Win_errhandler_function *win_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_WIN, (void (*)(void))win_errhandler_fn, errhandler); }
 int MPI_Win_create_keyval(MPI_Win_copy_attr_function *win_copy_attr_fn, MPI_Win_delete_attr_function *win_delete_attr_fn, int *win_keyval, void *extra_state) {
     if (!win_keyval) return MPI_ERR_ARG;
     struct keyval *kv = keyval_create(OBJ_WIN, win_keyval, extra_state);
@@ -4037,13 +4530,13 @@ int MPI_Win_flush_local_all(MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush_local(int rank, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_flush(int rank, MPI_Win win) { return MPI_SUCCESS; }
 int MPI_Win_free(MPI_Win *win) {
-    if (!win) return MPI_SUCCESS;
-    if (*win != MPI_WIN_NULL) {
-        /* If a delete callback fails, the window is not freed. */
-        int err = attr_delete_all(OBJ_WIN, (intptr_t)*win);
-        if (err != MPI_SUCCESS) return err;
-    }
+    if (!win) return MPI_ERR_ARG;
+    if (*win == MPI_WIN_NULL) return MPI_ERR_WIN;
+    /* If a delete callback fails, the window is not freed. */
+    int err = attr_delete_all(OBJ_WIN, (intptr_t)*win);
+    if (err != MPI_SUCCESS) return err;
     drop_object_name(OBJ_WIN, (intptr_t)*win);
+    errhandler_detach(OBJ_WIN, (intptr_t)*win);
     *win = MPI_WIN_NULL;
     return MPI_SUCCESS;
 }
@@ -4056,7 +4549,7 @@ int MPI_Win_get_attr(MPI_Win win, int win_keyval, void *attribute_val, int *flag
     if (win_keyval >= MPI_WIN_BASE && win_keyval <= MPI_WIN_MODEL) { *flag = 0; return MPI_SUCCESS; }
     return attr_get(OBJ_WIN, (intptr_t)win, win_keyval, attribute_val, flag);
 }
-int MPI_Win_get_errhandler(MPI_Win win, MPI_Errhandler *errhandler) { if(errhandler)*errhandler=MPI_ERRHANDLER_NULL; return MPI_SUCCESS; }
+int MPI_Win_get_errhandler(MPI_Win win, MPI_Errhandler *errhandler) { if (win == MPI_WIN_NULL) return MPI_ERR_WIN; return errhandler_get(OBJ_WIN, (intptr_t)win, errhandler); }
 int MPI_Win_get_group(MPI_Win win, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Win_get_info(MPI_Win win, MPI_Info *info_used) { return win == MPI_WIN_NULL ? MPI_ERR_WIN : no_hints_in_use(info_used); }
 int MPI_Win_get_name(MPI_Win win, char *win_name, int *resultlen) {
@@ -4068,7 +4561,7 @@ int MPI_Win_post(MPI_Group group, int assert, MPI_Win win) { return MPI_SUCCESS;
 int MPI_Win_set_attr(MPI_Win win, int win_keyval, void *attribute_val) {
     return win == MPI_WIN_NULL ? MPI_ERR_WIN : attr_set(OBJ_WIN, (intptr_t)win, win_keyval, attribute_val);
 }
-int MPI_Win_set_errhandler(MPI_Win win, MPI_Errhandler errhandler) { return MPI_SUCCESS; }
+int MPI_Win_set_errhandler(MPI_Win win, MPI_Errhandler errhandler) { if (win == MPI_WIN_NULL) return MPI_ERR_WIN; return errhandler_set(OBJ_WIN, (intptr_t)win, errhandler); }
 int MPI_Win_set_info(MPI_Win win, MPI_Info info) { return MPI_SUCCESS; }
 int MPI_Win_set_name(MPI_Win win, const char *win_name) {
     if (win == MPI_WIN_NULL) return MPI_ERR_WIN;
