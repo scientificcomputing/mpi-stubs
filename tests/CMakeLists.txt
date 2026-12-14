@@ -152,6 +152,15 @@ add_test(NAME Buffer COMMAND test_buffer)
 add_test(NAME Buffer.stub COMMAND test_buffer stub)
 set_tests_properties(Buffer.stub PROPERTIES LABELS "stub")
 
+# File I/O: file properties, views with gaps, the file pointers, seeking, nonblocking and
+# split collective accesses, MPI_MODE_APPEND, MPI_MODE_DELETE_ON_CLOSE and
+# MPI_Register_datarep. Portable: the test needs one process. FileIO.stub also checks the
+# stub's error classes and its answers to erroneous calls.
+mpi_stubs_add_test_executable(test_file_io test_file_io.c)
+add_test(NAME FileIO COMMAND test_file_io)
+add_test(NAME FileIO.stub COMMAND test_file_io stub)
+set_tests_properties(FileIO.stub PROPERTIES LABELS "stub")
+
 # Error handling: the predefined error classes, the error classes, codes and strings a user
 # adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
 # sessions, and the process sets of a session. Portable: the test needs one process.

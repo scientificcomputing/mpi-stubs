@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
 
 #ifdef _WIN32
 #include <io.h>
@@ -1392,7 +1393,6 @@ static void put_addr(struct dtype *t, MPI_Count v) {
 static void put_type(struct dtype *t, struct dtype *c) { t->types[t->nd++] = c->handle; type_ref(c); }
 
 static MPI_Count get_type_size(MPI_Datatype type) { struct dtype *t = type_get(type); return t ? t->size : 0; }
-static MPI_Aint get_type_true_lb(MPI_Datatype type) { struct dtype *t = type_get(type); return t ? t->true_lb : 0; }
 static MPI_Aint get_type_extent(MPI_Datatype type) { struct dtype *t = type_get(type); return t ? t->ub - t->lb : 0; }
 
 /* Visit the data of count copies of t at base, in type-map order, as runs of contiguous
@@ -2380,22 +2380,292 @@ static int multiple_result(int n, const int *errs, MPI_Status *statuses) {
 /* The error that a wait returns for a request that only a later call could complete. */
 #define ERR_DEADLOCK MPI_ERR_OTHER
 
-#define MAX_FD 65536
+/* --- Files (MPI-5.0 Chapter 14) --- */
+/* A file opened by MPI_File_open. Its view (Section 14.3) starts disp bytes into the file
+ * and tiles the rest with copies of filetype, extent(filetype) bytes apart. An access sees
+ * the bytes that the type map of each copy covers, in type-map order: runs lists them for
+ * one copy, as offsets from the start of the copy. The file pointers count bytes of this
+ * visible data; MPI_File_get_position reports them in etypes. */
+struct file_run { MPI_Aint off; MPI_Count len; };
+enum split_kind { SPLIT_NONE, SPLIT_READ_ALL, SPLIT_READ_AT_ALL, SPLIT_READ_ORDERED,
+                  SPLIT_WRITE_ALL, SPLIT_WRITE_AT_ALL, SPLIT_WRITE_ORDERED };
+struct mpi_file {
+    int fd, amode, atomicity;
+    char *filename;                   /* for MPI_MODE_DELETE_ON_CLOSE */
+    MPI_Offset disp;
+    struct dtype *etype, *filetype;   /* the view holds a reference to both */
+    char datarep[MPI_MAX_DATAREP_STRING];
+    struct file_run *runs;
+    int nruns, contiguous;            /* contiguous: the copies of filetype abut */
+    MPI_Offset pos, shared_pos;       /* the file pointers, in bytes of visible data */
+    enum split_kind split;            /* the split collective begun and not yet ended */
+    const void *split_buf;
+    MPI_Count split_bytes;
+};
+static struct mpi_file **files = NULL;
+static int num_files = 0, files_cap = 0;
 #define FILE_HANDLE_OFFSET 10000
-
-static MPI_Offset file_views[MAX_FD] = {0};
-static size_t file_etypes[MAX_FD] = {0};
-static MPI_Aint file_view_lbs[MAX_FD] = {0};
-static MPI_Aint file_view_true_lbs[MAX_FD] = {0};
-/* Whether the file descriptor belongs to a file opened by MPI_File_open and not closed. */
-static unsigned char file_live[MAX_FD] = {0};
-static int file_valid(MPI_File fh) {
-    intptr_t fd = (intptr_t)fh - FILE_HANDLE_OFFSET;
-    return fd >= 0 && fd < MAX_FD && file_live[fd];
+static struct mpi_file *file_get(MPI_File fh) {
+    intptr_t i = (intptr_t)fh - FILE_HANDLE_OFFSET;
+    return i >= 0 && i < num_files ? files[i] : NULL;
 }
-#define CHECK_FILE(fh) do { if (!file_valid(fh)) return MPI_ERR_FILE; } while (0)
+#define CHECK_FILE(fh) do { if (!file_get(fh)) return MPI_ERR_FILE; } while (0)
 /* The error handler functions also take MPI_FILE_NULL, whose handler new files get. */
-#define CHECK_FILE_OR_NULL(fh) do { if ((fh) != MPI_FILE_NULL && !file_valid(fh)) return MPI_ERR_FILE; } while (0)
+#define CHECK_FILE_OR_NULL(fh) do { if ((fh) != MPI_FILE_NULL && !file_get(fh)) return MPI_ERR_FILE; } while (0)
+
+/* The error class of a failed system call on a file (Section 14.7). */
+static int file_errno(int e) {
+    switch (e) {
+    case ENOENT: return MPI_ERR_NO_SUCH_FILE;
+    case EEXIST: return MPI_ERR_FILE_EXISTS;
+    case EACCES: case EPERM: return MPI_ERR_ACCESS;
+    case EROFS: return MPI_ERR_READ_ONLY;
+    case ENOSPC: return MPI_ERR_NO_SPACE;
+#ifdef EDQUOT
+    case EDQUOT: return MPI_ERR_QUOTA;
+#endif
+    case ENAMETOOLONG: case ENOTDIR: case EISDIR: return MPI_ERR_BAD_FILE;
+    default: return MPI_ERR_IO;
+    }
+}
+
+/* Data representations registered with MPI_Register_datarep. One without conversion
+ * functions accesses the data in the native representation (Section 14.5.3). */
+struct datarep { char name[MPI_MAX_DATAREP_STRING]; int converts; };
+static struct datarep *datareps = NULL;
+static int num_datareps = 0, datareps_cap = 0;
+
+static int datarep_register(const char *name, int converts) {
+    if (!name || strlen(name) >= MPI_MAX_DATAREP_STRING) return MPI_ERR_ARG;
+    if (strcmp(name, "native") == 0 || strcmp(name, "internal") == 0 || strcmp(name, "external32") == 0) return MPI_ERR_DUP_DATAREP;
+    for (int i = 0; i < num_datareps; i++) if (strcmp(datareps[i].name, name) == 0) return MPI_ERR_DUP_DATAREP;
+    if (grow_array((void **)&datareps, &datareps_cap, num_datareps + 1, sizeof(*datareps)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    strcpy(datareps[num_datareps].name, name);
+    datareps[num_datareps++].converts = converts;
+    return MPI_SUCCESS;
+}
+
+/* The stub stores data in the native representation only: "native" and "internal" (which
+ * the stub chooses to be native), and registered representations without conversion
+ * functions. */
+static int datarep_check(const char *name) {
+    if (!name) return MPI_ERR_ARG;
+    if (strcmp(name, "native") == 0 || strcmp(name, "internal") == 0) return MPI_SUCCESS;
+    for (int i = 0; i < num_datareps; i++)
+        if (strcmp(datareps[i].name, name) == 0) return datareps[i].converts ? MPI_ERR_UNSUPPORTED_DATAREP : MPI_SUCCESS;
+    return MPI_ERR_UNSUPPORTED_DATAREP;
+}
+
+/* Collect the runs of bytes of one copy of a filetype, merging runs that touch. */
+struct run_walk { struct walk w; struct file_run *runs; int n, cap; };
+static int collect_run(struct walk *w, char *addr, MPI_Count bytes, struct dtype *basic) {
+    (void)basic;
+    struct run_walk *rw = (struct run_walk *)w;
+    MPI_Aint off = (MPI_Aint)(intptr_t)addr;
+    if (rw->n > 0 && rw->runs[rw->n - 1].off + rw->runs[rw->n - 1].len == off) { rw->runs[rw->n - 1].len += bytes; return 0; }
+    if (grow_array((void **)&rw->runs, &rw->cap, rw->n + 1, sizeof(*rw->runs)) != MPI_SUCCESS) { w->err = MPI_ERR_NO_MEM; return 1; }
+    rw->runs[rw->n++] = (struct file_run){ off, bytes };
+    return 0;
+}
+
+/* The runs of filetype t for a view with etype e. The filetype must consist of whole
+ * etypes, and its displacements must be nonnegative and nondecreasing (Section 14.3). */
+static int view_runs(struct dtype *e, struct dtype *t, struct file_run **runs, int *nruns) {
+    if (e->size == 0 || t->size == 0 || t->size % e->size != 0 || t->ub - t->lb <= 0) return MPI_ERR_TYPE;
+    struct run_walk rw;
+    memset(&rw, 0, sizeof(rw));
+    rw.w.fn = collect_run;
+    walk_copies(&rw.w, t, 0, 1);
+    if (rw.w.err != MPI_SUCCESS) { free(rw.runs); return rw.w.err; }
+    for (int i = 0; i < rw.n; i++)
+        if (rw.runs[i].off < 0 || (i > 0 && rw.runs[i].off < rw.runs[i - 1].off + rw.runs[i - 1].len)) { free(rw.runs); return MPI_ERR_TYPE; }
+    *runs = rw.runs;
+    *nruns = rw.n;
+    return MPI_SUCCESS;
+}
+
+/* The position in the view of byte v of the visible data: the copy of the filetype, the
+ * run in it, and the offset in the run. */
+struct view_pos { MPI_Offset copy; int run; MPI_Count in; };
+static struct view_pos view_locate(const struct mpi_file *f, MPI_Offset v) {
+    struct view_pos p = { 0, 0, 0 };
+    if (f->contiguous) { p.in = v; return p; }
+    p.copy = v / f->filetype->size;
+    MPI_Count r = v % f->filetype->size;
+    while (r >= f->runs[p.run].len) r -= f->runs[p.run++].len;
+    p.in = r;
+    return p;
+}
+static MPI_Offset view_offset(const struct mpi_file *f, struct view_pos p) {
+    return f->disp + p.copy * (f->filetype->ub - f->filetype->lb) + f->runs[p.run].off + p.in;
+}
+
+/* Read or write bytes of visible data at visible byte v. A read stops at the end of the
+ * file; *done gets the bytes transferred. */
+static int view_access(struct mpi_file *f, int writing, MPI_Offset v, char *data, MPI_Count bytes, MPI_Count *done) {
+    struct view_pos p = view_locate(f, v);
+    *done = 0;
+    while (*done < bytes) {
+        MPI_Count n = bytes - *done;
+        if (!f->contiguous && n > f->runs[p.run].len - p.in) n = f->runs[p.run].len - p.in;
+        MPI_Offset at = view_offset(f, p);
+        ssize_t k = writing ? pwrite(f->fd, data + *done, (size_t)n, (off_t)at) : pread(f->fd, data + *done, (size_t)n, (off_t)at);
+        if (k < 0) return file_errno(errno);
+        if (k == 0) return writing ? MPI_ERR_IO : MPI_SUCCESS;
+        *done += k;
+        p.in += k;
+        if (!f->contiguous && p.in == f->runs[p.run].len) {
+            p.in = 0;
+            if (++p.run == f->nruns) { p.run = 0; p.copy++; }
+        }
+    }
+    return MPI_SUCCESS;
+}
+
+/* The bytes of visible data before the end of the file. */
+static int view_eof(const struct mpi_file *f, MPI_Offset *visible) {
+    struct stat st;
+    if (fstat(f->fd, &st) != 0) return file_errno(errno);
+    MPI_Offset rest = (MPI_Offset)st.st_size - f->disp;
+    *visible = 0;
+    if (rest <= 0) return MPI_SUCCESS;
+    if (f->contiguous) { *visible = rest > f->runs[0].off ? rest - f->runs[0].off : 0; return MPI_SUCCESS; }
+    MPI_Aint ext = f->filetype->ub - f->filetype->lb;
+    MPI_Offset copies = rest / ext, tail = rest % ext;
+    *visible = copies * f->filetype->size;
+    for (int i = 0; i < f->nruns; i++)
+        if (tail > f->runs[i].off) *visible += tail - f->runs[i].off < f->runs[i].len ? tail - f->runs[i].off : f->runs[i].len;
+    return MPI_SUCCESS;
+}
+
+/* Set the view of f; the file pointers go back to the start of the view. */
+static int view_set(struct mpi_file *f, MPI_Offset disp, struct dtype *e, struct dtype *t, const char *datarep) {
+    struct file_run *runs = NULL;
+    int nruns = 0;
+    int err = view_runs(e, t, &runs, &nruns);
+    if (err != MPI_SUCCESS) return err;
+    type_ref(e);
+    type_ref(t);
+    type_release(f->etype);
+    type_release(f->filetype);
+    free(f->runs);
+    f->etype = e;
+    f->filetype = t;
+    f->runs = runs;
+    f->nruns = nruns;
+    /* With one run that fills the extent, the copies abut and the view is contiguous. */
+    f->contiguous = nruns == 1 && runs[0].len == t->ub - t->lb;
+    f->disp = disp;
+    snprintf(f->datarep, sizeof(f->datarep), "%s", datarep);
+    f->pos = f->shared_pos = 0;
+    return MPI_SUCCESS;
+}
+
+enum file_ptr { PTR_EXPLICIT, PTR_INDIVIDUAL, PTR_SHARED };
+
+/* Read or write count copies of datatype at buf: at offset etypes into the view, or at the
+ * individual or the shared file pointer, which then moves past the data accessed
+ * (Section 14.4). *done gets the bytes transferred. */
+static int file_io(MPI_File fh, int writing, enum file_ptr ptr, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Count *done) {
+    *done = 0;
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (writing && (f->amode & MPI_MODE_RDONLY)) return MPI_ERR_READ_ONLY;
+    if (!writing && (f->amode & MPI_MODE_WRONLY)) return MPI_ERR_ACCESS;
+    /* A file opened with MPI_MODE_SEQUENTIAL has only the shared file pointer. */
+    if (ptr != PTR_SHARED && (f->amode & MPI_MODE_SEQUENTIAL)) return MPI_ERR_UNSUPPORTED_OPERATION;
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (ptr == PTR_EXPLICIT && offset < 0) return MPI_ERR_ARG;
+    MPI_Offset *fp = ptr == PTR_INDIVIDUAL ? &f->pos : ptr == PTR_SHARED ? &f->shared_pos : NULL;
+    MPI_Offset v = fp ? *fp : offset * f->etype->size;
+    MPI_Count bytes = count * t->size;
+    if (bytes == 0) return MPI_SUCCESS;
+    int direct = type_is_run(t, count);
+    char *data = direct ? (char *)BUF_AT(buf, t->true_lb) : (char *)malloc((size_t)bytes);
+    if (!data) return MPI_ERR_NO_MEM;
+    if (writing && !direct) type_pack(buf, count, t, data, bytes);
+    int err = view_access(f, writing, v, data, bytes, done);
+    if (!writing && !direct && *done > 0) type_unpack(data, *done, buf, count, t);
+    if (!direct) free(data);
+    if (fp) *fp += *done;
+    return err;
+}
+
+/* The status of a file access: the bytes transferred. */
+static void file_status(MPI_Status *status, MPI_Count bytes) { set_status(status, MPI_ANY_SOURCE, MPI_ANY_TAG, bytes, 0); }
+
+/* A nonblocking access runs at once; its request is a complete generalized request whose
+ * status holds the bytes transferred. */
+static int file_request_query(void *extra, MPI_Status *status) { file_status(status, *(MPI_Count *)extra); return MPI_SUCCESS; }
+static int file_request_free(void *extra) { free(extra); return MPI_SUCCESS; }
+static int file_request(int err, MPI_Count bytes, MPI_Request *request) {
+    if (err != MPI_SUCCESS) return err;
+    MPI_Count *extra = (MPI_Count *)malloc(sizeof(*extra));
+    if (!extra) return MPI_ERR_NO_MEM;
+    *extra = bytes;
+    err = MPI_Grequest_start(file_request_query, file_request_free, NULL, extra, request);
+    if (err != MPI_SUCCESS) { free(extra); return err; }
+    return MPI_Grequest_complete(*request);
+}
+
+/* A split collective access runs in its begin call; the end call returns its status. Only
+ * one split collective can be active on a file at a time (Section 14.4.5). */
+static int file_split_begin(MPI_File fh, enum split_kind kind, enum file_ptr ptr, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (f->split != SPLIT_NONE) return MPI_ERR_OTHER;
+    MPI_Count done = 0;
+    int err = file_io(fh, kind >= SPLIT_WRITE_ALL, ptr, offset, (void *)(uintptr_t)buf, count, datatype, &done);
+    if (err != MPI_SUCCESS) return err;
+    f->split = kind;
+    f->split_buf = buf;
+    f->split_bytes = done;
+    return MPI_SUCCESS;
+}
+/* The end call must match the begin call in kind and buffer. */
+static int file_split_end(MPI_File fh, enum split_kind kind, const void *buf, MPI_Status *status) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (f->split != kind || f->split_buf != buf) return MPI_ERR_OTHER;
+    f->split = SPLIT_NONE;
+    file_status(status, f->split_bytes);
+    return MPI_SUCCESS;
+}
+
+/* Move a file pointer to offset etypes from the start of the view, the current position,
+ * or the end of the file (Section 14.4.3). */
+static int file_seek(MPI_File fh, MPI_Offset offset, int whence, int shared) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (!shared && (f->amode & MPI_MODE_SEQUENTIAL)) return MPI_ERR_UNSUPPORTED_OPERATION;
+    MPI_Offset *fp = shared ? &f->shared_pos : &f->pos;
+    MPI_Count esize = f->etype->size;
+    MPI_Offset base;
+    switch (whence) {
+    case MPI_SEEK_SET: base = 0; break;
+    case MPI_SEEK_CUR: base = *fp / esize; break;
+    case MPI_SEEK_END: {
+        MPI_Offset visible;
+        int err = view_eof(f, &visible);
+        if (err != MPI_SUCCESS) return err;
+        base = (visible + esize - 1) / esize;
+        break;
+    }
+    default: return MPI_ERR_ARG;
+    }
+    if (base + offset < 0) return MPI_ERR_ARG;
+    *fp = (base + offset) * esize;
+    return MPI_SUCCESS;
+}
+
+/* The handle of a datatype of a view for MPI_File_get_view: a predefined datatype itself,
+ * a derived one as a new handle that the caller frees. */
+static int view_type_handle(struct dtype *t, MPI_Datatype *handle) {
+    if (t->predefined) { *handle = t->handle; return MPI_SUCCESS; }
+    return MPI_Type_dup(t->handle, handle);
+}
 
 /* --- Reduction operations --- */
 /* The operations a user makes with MPI_Op_create: entry i has the handle OP_OFFSET + i. A
@@ -3354,151 +3624,222 @@ int MPI_Fetch_and_op(const void *origin_addr, void *result_addr, MPI_Datatype da
 int MPI_File_call_errhandler(MPI_File fh, int errorcode) { CHECK_FILE_OR_NULL(fh); return errhandler_call(OBJ_FILE, (intptr_t)fh, errorcode); }
 int MPI_File_close(MPI_File *fh) {
     if (!fh) return MPI_ERR_ARG;
-    CHECK_FILE(*fh);
-    int fd = (int)(intptr_t)*fh - FILE_HANDLE_OFFSET;
-    close(fd);
-    file_live[fd] = 0;
+    struct mpi_file *f = file_get(*fh);
+    if (!f) return MPI_ERR_FILE;
+    int err = close(f->fd) == 0 ? MPI_SUCCESS : file_errno(errno);
+    if ((f->amode & MPI_MODE_DELETE_ON_CLOSE) && unlink(f->filename) != 0 && err == MPI_SUCCESS) err = file_errno(errno);
+    type_release(f->etype);
+    type_release(f->filetype);
+    free(f->runs);
+    free(f->filename);
+    free(f);
+    files[(intptr_t)*fh - FILE_HANDLE_OFFSET] = NULL;
     errhandler_detach(OBJ_FILE, (intptr_t)*fh);
     *fh = MPI_FILE_NULL;
-    return MPI_SUCCESS;
+    return err;
 }
 int MPI_File_create_errhandler(MPI_File_errhandler_function *file_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_FILE, (void (*)(void))file_errhandler_fn, errhandler); }
-int MPI_File_delete(const char *filename, MPI_Info info) { unlink(filename); return MPI_SUCCESS; }
-int MPI_File_get_amode(MPI_File fh, int *amode) { if(amode)*amode=0; return MPI_SUCCESS; }
-int MPI_File_get_atomicity(MPI_File fh, int *flag) { if(flag)*flag=0; return MPI_SUCCESS; }
-int MPI_File_get_byte_offset(MPI_File fh, MPI_Offset offset, MPI_Offset *disp) { if(disp)*disp=offset; return MPI_SUCCESS; }
+int MPI_File_delete(const char *filename, MPI_Info info) { if (!filename) return MPI_ERR_ARG; return unlink(filename) == 0 ? MPI_SUCCESS : file_errno(errno); }
+int MPI_File_get_amode(MPI_File fh, int *amode) { struct mpi_file *f = file_get(fh); if (!f) return MPI_ERR_FILE; if (!amode) return MPI_ERR_ARG; *amode = f->amode; return MPI_SUCCESS; }
+int MPI_File_get_atomicity(MPI_File fh, int *flag) { struct mpi_file *f = file_get(fh); if (!f) return MPI_ERR_FILE; if (!flag) return MPI_ERR_ARG; *flag = f->atomicity; return MPI_SUCCESS; }
+int MPI_File_get_byte_offset(MPI_File fh, MPI_Offset offset, MPI_Offset *disp) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (!disp || offset < 0) return MPI_ERR_ARG;
+    *disp = view_offset(f, view_locate(f, offset * f->etype->size));
+    return MPI_SUCCESS;
+}
 int MPI_File_get_errhandler(MPI_File file, MPI_Errhandler *errhandler) { CHECK_FILE_OR_NULL(file); return errhandler_get(OBJ_FILE, (intptr_t)file, errhandler); }
-/* The group of the communicator the file was opened with, which holds the one process. */
 int MPI_File_get_group(MPI_File fh, MPI_Group *group) {
+    /* The group of the communicator the file was opened with, which holds the one process. */
     CHECK_FILE(fh);
     if (!group) return MPI_ERR_ARG;
     *group = (MPI_Group)(intptr_t)next_group_id++;
     return MPI_SUCCESS;
 }
 int MPI_File_get_info(MPI_File fh, MPI_Info *info_used) { CHECK_FILE(fh); return no_hints_in_use(info_used); }
-int MPI_File_get_position(MPI_File fh, MPI_Offset *offset) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(offset)*offset=lseek(fd,0,SEEK_CUR); return MPI_SUCCESS; }
-int MPI_File_get_position_shared(MPI_File fh, MPI_Offset *offset) { return MPI_File_get_position(fh,offset); }
-int MPI_File_get_size(MPI_File fh, MPI_Offset *size) { struct stat st; int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(fstat(fd,&st)!=0)return MPI_ERR_IO; if(size)*size=st.st_size; return MPI_SUCCESS; }
-int MPI_File_get_type_extent(MPI_File fh, MPI_Datatype datatype, MPI_Aint *extent) { if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
-int MPI_File_get_type_extent_c(MPI_File fh, MPI_Datatype datatype, MPI_Count *extent) { if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
-int MPI_File_get_view(MPI_File fh, MPI_Offset *disp, MPI_Datatype *etype, MPI_Datatype *filetype, char *datarep) { return MPI_SUCCESS; }
-int MPI_File_iread(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_all(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_all_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_at(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_at_all(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_at_all_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_at_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_shared(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iread_shared_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_read(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_all(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_all_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_at(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_at_all(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_at_all_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_at_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write_at(fh,offset,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_shared(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-int MPI_File_iwrite_shared_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_File_write(fh,buf,count,datatype,MPI_STATUS_IGNORE); }
-
-int MPI_File_open(MPI_Comm comm, const char *filename, int amode, MPI_Info info, MPI_File *fh) {
-    int flags = 0; if(amode&MPI_MODE_RDWR)flags|=O_RDWR; else if(amode&MPI_MODE_WRONLY)flags|=O_WRONLY; else flags|=O_RDONLY;
-    if(amode&MPI_MODE_CREATE)flags|=O_CREAT; if(amode&MPI_MODE_EXCL)flags|=O_EXCL; if(amode&MPI_MODE_APPEND)flags|=O_APPEND;
-    int fd = open(filename, flags, 0666); if(fd<0)return MPI_ERR_IO;
-    if (fd >= MAX_FD) { close(fd); return MPI_ERR_NO_SPACE; } /* the stub keeps state for MAX_FD descriptors */
-    file_views[fd]=0; file_etypes[fd]=1; file_view_lbs[fd]=0; file_view_true_lbs[fd]=0; file_live[fd]=1;
-    /* A new file gets the default file error handler, the one of MPI_FILE_NULL (Section 14.7). */
-    errhandler_inherit(OBJ_FILE, (intptr_t)(fd + FILE_HANDLE_OFFSET), (intptr_t)MPI_FILE_NULL);
-    if(fh)*fh=(MPI_File)(intptr_t)(fd+FILE_HANDLE_OFFSET); return MPI_SUCCESS;
-}
-int MPI_File_preallocate(MPI_File fh, MPI_Offset size) { return MPI_File_set_size(fh, size); }
-
-/* Read or write count copies of datatype at buf, at offset in fd, or at the file pointer
- * if offset is negative. The file holds the data in type-map order, without the gaps. */
-static int file_transfer(int fd, int writing, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    struct dtype *t = type_get(datatype);
-    if (!t) return MPI_ERR_TYPE;
-    if (count < 0) return MPI_ERR_COUNT;
-    MPI_Count bytes = count * t->size;
-    if (bytes == 0) { set_status_count(status, 0); return MPI_SUCCESS; }
-    int direct = type_is_run(t, count);
-    char *data = direct ? (char *)BUF_AT(buf, t->true_lb) : (char *)malloc((size_t)bytes);
-    if (!data) return MPI_ERR_NO_MEM;
-    if (writing && !direct) type_pack(buf, count, t, data, bytes);
-    ssize_t n;
-    if (writing) n = offset < 0 ? write(fd, data, (size_t)bytes) : pwrite(fd, data, (size_t)bytes, (off_t)offset);
-    else n = offset < 0 ? read(fd, data, (size_t)bytes) : pread(fd, data, (size_t)bytes, (off_t)offset);
-    if (n > 0 && !writing && !direct) type_unpack(data, n, buf, count, t);
-    if (!direct) free(data);
-    if (n < 0) return MPI_ERR_IO;
-    set_status_count(status, n);
+int MPI_File_get_position(MPI_File fh, MPI_Offset *offset) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (!offset) return MPI_ERR_ARG;
+    if (f->amode & MPI_MODE_SEQUENTIAL) return MPI_ERR_UNSUPPORTED_OPERATION;
+    *offset = f->pos / f->etype->size;
     return MPI_SUCCESS;
 }
-int MPI_File_read_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    return file_transfer((int)(intptr_t)fh - FILE_HANDLE_OFFSET, 0, -1, buf, count, datatype, status);
+int MPI_File_get_position_shared(MPI_File fh, MPI_Offset *offset) { struct mpi_file *f = file_get(fh); if (!f) return MPI_ERR_FILE; if (!offset) return MPI_ERR_ARG; *offset = f->shared_pos / f->etype->size; return MPI_SUCCESS; }
+int MPI_File_get_size(MPI_File fh, MPI_Offset *size) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (!size) return MPI_ERR_ARG;
+    struct stat st;
+    if (fstat(f->fd, &st) != 0) return file_errno(errno);
+    *size = (MPI_Offset)st.st_size;
+    return MPI_SUCCESS;
 }
-int MPI_File_read(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_read_all(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_read_all_begin(MPI_File fh, void *buf, int count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_read_all_begin_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_read_all_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_read_all_end(MPI_File fh, void *buf, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_File_read_at_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    int fd = (int)(intptr_t)fh-FILE_HANDLE_OFFSET; size_t etype_sz = (fd>=0&&fd<MAX_FD)?file_etypes[fd]:1;
-    MPI_Offset act_offset = ((fd>=0&&fd<MAX_FD)?file_views[fd]:0)+((fd>=0&&fd<MAX_FD)?file_view_true_lbs[fd]:0)+(offset*etype_sz);
-    return file_transfer(fd, 0, act_offset, buf, count, datatype, status);
+int MPI_File_get_type_extent(MPI_File fh, MPI_Datatype datatype, MPI_Aint *extent) { CHECK_FILE(fh); struct dtype *t = type_get(datatype); if (!t) return MPI_ERR_TYPE; if (!extent) return MPI_ERR_ARG; *extent = t->ub - t->lb; return MPI_SUCCESS; }
+int MPI_File_get_type_extent_c(MPI_File fh, MPI_Datatype datatype, MPI_Count *extent) { CHECK_FILE(fh); struct dtype *t = type_get(datatype); if (!t) return MPI_ERR_TYPE; if (!extent) return MPI_ERR_ARG; *extent = t->ub - t->lb; return MPI_SUCCESS; }
+int MPI_File_get_view(MPI_File fh, MPI_Offset *disp, MPI_Datatype *etype, MPI_Datatype *filetype, char *datarep) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (!disp || !etype || !filetype || !datarep) return MPI_ERR_ARG;
+    int err = view_type_handle(f->etype, etype);
+    if (err != MPI_SUCCESS) return err;
+    err = view_type_handle(f->filetype, filetype);
+    if (err != MPI_SUCCESS) return err;
+    *disp = f->disp;
+    strcpy(datarep, f->datarep);
+    return MPI_SUCCESS;
 }
-int MPI_File_read_at(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_at_c(fh, offset, buf, count, datatype, status); }
-int MPI_File_read_at_all(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_at_c(fh, offset, buf, count, datatype, status); }
-int MPI_File_read_at_all_begin(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_read_at_all_begin_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_read_at_all_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_at_c(fh, offset, buf, count, datatype, status); }
-int MPI_File_read_at_all_end(MPI_File fh, void *buf, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_File_read_ordered(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_read_ordered_begin(MPI_File fh, void *buf, int count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_read_ordered_begin_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_read_ordered_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_read_ordered_end(MPI_File fh, void *buf, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_File_read_shared(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_read_shared_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
-int MPI_File_seek(MPI_File fh, MPI_Offset offset, int whence) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; lseek(fd,offset,whence); return MPI_SUCCESS; }
-int MPI_File_seek_shared(MPI_File fh, MPI_Offset offset, int whence) { return MPI_File_seek(fh,offset,whence); }
-int MPI_File_set_atomicity(MPI_File fh, int flag) { return MPI_SUCCESS; }
+int MPI_File_iread(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_all(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_all_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_at(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_at_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_at_all(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_at_all_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_shared(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iread_shared_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 0, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_all(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_all_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_at(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_at_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_at_all(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_at_all_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_shared(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_iwrite_shared_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Request *request) { if (!request) return MPI_ERR_ARG; MPI_Count done = 0; int err = file_io(fh, 1, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); return file_request(err, done, request); }
+int MPI_File_open(MPI_Comm comm, const char *filename, int amode, MPI_Info info, MPI_File *fh) {
+    CHECK_COMM(comm);
+    if (!fh || !filename) return MPI_ERR_ARG;
+    /* Exactly one of the access modes; MPI_MODE_RDONLY with MPI_MODE_CREATE or
+     * MPI_MODE_EXCL, and MPI_MODE_RDWR with MPI_MODE_SEQUENTIAL, are erroneous (Section 14.2.1). */
+    int access = amode & (MPI_MODE_RDONLY | MPI_MODE_WRONLY | MPI_MODE_RDWR);
+    if (access != MPI_MODE_RDONLY && access != MPI_MODE_WRONLY && access != MPI_MODE_RDWR) return MPI_ERR_AMODE;
+    if ((amode & MPI_MODE_RDONLY) && (amode & (MPI_MODE_CREATE | MPI_MODE_EXCL))) return MPI_ERR_AMODE;
+    if ((amode & MPI_MODE_RDWR) && (amode & MPI_MODE_SEQUENTIAL)) return MPI_ERR_AMODE;
+    int flags = access == MPI_MODE_RDWR ? O_RDWR : access == MPI_MODE_WRONLY ? O_WRONLY : O_RDONLY;
+    if (amode & MPI_MODE_CREATE) flags |= O_CREAT;
+    if (amode & MPI_MODE_EXCL) flags |= O_EXCL;
+#ifdef O_BINARY
+    flags |= O_BINARY;
+#endif
+    /* MPI_MODE_APPEND only moves the initial file pointers to the end; with O_APPEND, a
+     * write at an explicit offset would go to the end too. */
+    int i = 0;
+    while (i < num_files && files[i]) i++;
+    if (i == num_files && grow_array((void **)&files, &files_cap, num_files + 1, sizeof(*files)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    struct mpi_file *f = (struct mpi_file *)calloc(1, sizeof(*f));
+    char *name = f ? (char *)malloc(strlen(filename) + 1) : NULL;
+    if (!name) { free(f); return MPI_ERR_NO_MEM; }
+    strcpy(name, filename);
+    int fd = open(filename, flags, 0666);
+    if (fd < 0) { int err = file_errno(errno); free(name); free(f); return err; }
+    f->fd = fd;
+    f->amode = amode;
+    f->filename = name;
+    struct dtype *byte = type_get(MPI_BYTE);
+    int err = view_set(f, 0, byte, byte, "native");
+    struct stat st;
+    if (err == MPI_SUCCESS && (amode & MPI_MODE_APPEND)) {
+        if (fstat(fd, &st) == 0) f->pos = f->shared_pos = (MPI_Offset)st.st_size;
+        else err = file_errno(errno);
+    }
+    if (err != MPI_SUCCESS) { close(fd); free(f->runs); free(name); free(f); return err; }
+    if (i == num_files) num_files++;
+    files[i] = f;
+    *fh = (MPI_File)(intptr_t)(FILE_HANDLE_OFFSET + i);
+    /* A new file gets the default file error handler, the one of MPI_FILE_NULL (Section 14.7). */
+    errhandler_inherit(OBJ_FILE, (intptr_t)*fh, (intptr_t)MPI_FILE_NULL);
+    return MPI_SUCCESS;
+}
+int MPI_File_preallocate(MPI_File fh, MPI_Offset size) {
+    /* Preallocation never shrinks the file (Section 14.2.5). */
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (size < 0) return MPI_ERR_ARG;
+    struct stat st;
+    if (fstat(f->fd, &st) != 0) return file_errno(errno);
+    if ((MPI_Offset)st.st_size >= size) return MPI_SUCCESS;
+    return ftruncate(f->fd, (off_t)size) == 0 ? MPI_SUCCESS : file_errno(errno);
+}
+int MPI_File_read(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_all(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_all_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_all_begin(MPI_File fh, void *buf, int count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_READ_ALL, PTR_INDIVIDUAL, 0, buf, count, datatype); }
+int MPI_File_read_all_begin_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_READ_ALL, PTR_INDIVIDUAL, 0, buf, count, datatype); }
+int MPI_File_read_all_end(MPI_File fh, void *buf, MPI_Status *status) { return file_split_end(fh, SPLIT_READ_ALL, buf, status); }
+int MPI_File_read_at(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_at_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_at_all(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_at_all_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_at_all_begin(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_READ_AT_ALL, PTR_EXPLICIT, offset, buf, count, datatype); }
+int MPI_File_read_at_all_begin_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_READ_AT_ALL, PTR_EXPLICIT, offset, buf, count, datatype); }
+int MPI_File_read_at_all_end(MPI_File fh, void *buf, MPI_Status *status) { return file_split_end(fh, SPLIT_READ_AT_ALL, buf, status); }
+int MPI_File_read_ordered(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_ordered_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_ordered_begin(MPI_File fh, void *buf, int count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_READ_ORDERED, PTR_SHARED, 0, buf, count, datatype); }
+int MPI_File_read_ordered_begin_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_READ_ORDERED, PTR_SHARED, 0, buf, count, datatype); }
+int MPI_File_read_ordered_end(MPI_File fh, void *buf, MPI_Status *status) { return file_split_end(fh, SPLIT_READ_ORDERED, buf, status); }
+int MPI_File_read_shared(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_read_shared_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 0, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_seek(MPI_File fh, MPI_Offset offset, int whence) { return file_seek(fh, offset, whence, 0); }
+int MPI_File_seek_shared(MPI_File fh, MPI_Offset offset, int whence) { return file_seek(fh, offset, whence, 1); }
+int MPI_File_set_atomicity(MPI_File fh, int flag) { struct mpi_file *f = file_get(fh); if (!f) return MPI_ERR_FILE; f->atomicity = flag != 0; return MPI_SUCCESS; }
 int MPI_File_set_errhandler(MPI_File file, MPI_Errhandler errhandler) { CHECK_FILE_OR_NULL(file); return errhandler_set(OBJ_FILE, (intptr_t)file, errhandler); }
-int MPI_File_set_info(MPI_File fh, MPI_Info info) { return MPI_SUCCESS; }
-int MPI_File_set_size(MPI_File fh, MPI_Offset size) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(ftruncate(fd,size)!=0)return MPI_ERR_IO; return MPI_SUCCESS; }
-int MPI_File_set_view(MPI_File fh, MPI_Offset disp, MPI_Datatype etype, MPI_Datatype filetype, const char *datarep, MPI_Info info) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; if(fd>=0&&fd<MAX_FD){ file_views[fd]=disp; size_t etsz=get_type_size(etype); file_etypes[fd]=etsz>0?etsz:1; file_view_true_lbs[fd]=get_type_true_lb(filetype); } lseek(fd,disp+file_view_true_lbs[fd],SEEK_SET); return MPI_SUCCESS; }
-int MPI_File_sync(MPI_File fh) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; fsync(fd); return MPI_SUCCESS; }
-
-int MPI_File_write_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    return file_transfer((int)(intptr_t)fh - FILE_HANDLE_OFFSET, 1, -1, (void *)(uintptr_t)buf, count, datatype, status);
+int MPI_File_set_info(MPI_File fh, MPI_Info info) { CHECK_FILE(fh); return MPI_SUCCESS; }
+int MPI_File_set_size(MPI_File fh, MPI_Offset size) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    if (size < 0) return MPI_ERR_ARG;
+    return ftruncate(f->fd, (off_t)size) == 0 ? MPI_SUCCESS : file_errno(errno);
 }
-int MPI_File_write(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
-int MPI_File_write_all(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
-int MPI_File_write_all_begin(MPI_File fh, const void *buf, int count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_write_all_begin_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_write_all_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
-int MPI_File_write_all_end(MPI_File fh, const void *buf, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_File_write_at_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    int fd = (int)(intptr_t)fh-FILE_HANDLE_OFFSET; size_t etype_sz = (fd>=0&&fd<MAX_FD)?file_etypes[fd]:1;
-    MPI_Offset act_offset = ((fd>=0&&fd<MAX_FD)?file_views[fd]:0)+((fd>=0&&fd<MAX_FD)?file_view_true_lbs[fd]:0)+(offset*etype_sz);
-    return file_transfer(fd, 1, act_offset, (void *)(uintptr_t)buf, count, datatype, status);
+int MPI_File_set_view(MPI_File fh, MPI_Offset disp, MPI_Datatype etype, MPI_Datatype filetype, const char *datarep, MPI_Info info) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    struct dtype *e = type_get(etype), *t = type_get(filetype);
+    if (!e || !t) return MPI_ERR_TYPE;
+    int err = datarep_check(datarep);
+    if (err != MPI_SUCCESS) return err;
+    /* MPI_DISPLACEMENT_CURRENT, the position of the shared file pointer, is only for files
+     * opened with MPI_MODE_SEQUENTIAL (Section 14.3). */
+    if (disp == MPI_DISPLACEMENT_CURRENT) {
+        if (!(f->amode & MPI_MODE_SEQUENTIAL)) return MPI_ERR_ARG;
+        disp = view_offset(f, view_locate(f, f->shared_pos));
+    } else if (disp < 0) return MPI_ERR_ARG;
+    return view_set(f, disp, e, t, datarep);
 }
-int MPI_File_write_at(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_at_c(fh, offset, buf, count, datatype, status); }
-int MPI_File_write_at_all(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_at_c(fh, offset, buf, count, datatype, status); }
-int MPI_File_write_at_all_begin(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_write_at_all_begin_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_write_at_all_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_at_c(fh, offset, buf, count, datatype, status); }
-int MPI_File_write_at_all_end(MPI_File fh, const void *buf, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_File_write_ordered(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
-int MPI_File_write_ordered_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
-int MPI_File_write_ordered_begin(MPI_File fh, const void *buf, int count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_write_ordered_begin_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_File_write_ordered_end(MPI_File fh, const void *buf, MPI_Status *status) { return MPI_SUCCESS; }
-int MPI_File_write_shared(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
-int MPI_File_write_shared_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
+int MPI_File_sync(MPI_File fh) {
+    struct mpi_file *f = file_get(fh);
+    if (!f) return MPI_ERR_FILE;
+    /* Some file systems cannot sync, and say so with EINVAL; their data are not cached. */
+    return fsync(f->fd) == 0 || errno == EINVAL ? MPI_SUCCESS : file_errno(errno);
+}
+int MPI_File_write(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_all(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_all_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_INDIVIDUAL, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_all_begin(MPI_File fh, const void *buf, int count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_WRITE_ALL, PTR_INDIVIDUAL, 0, buf, count, datatype); }
+int MPI_File_write_all_begin_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_WRITE_ALL, PTR_INDIVIDUAL, 0, buf, count, datatype); }
+int MPI_File_write_all_end(MPI_File fh, const void *buf, MPI_Status *status) { return file_split_end(fh, SPLIT_WRITE_ALL, buf, status); }
+int MPI_File_write_at(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_at_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_at_all(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_at_all_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_EXPLICIT, offset, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_at_all_begin(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_WRITE_AT_ALL, PTR_EXPLICIT, offset, buf, count, datatype); }
+int MPI_File_write_at_all_begin_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_WRITE_AT_ALL, PTR_EXPLICIT, offset, buf, count, datatype); }
+int MPI_File_write_at_all_end(MPI_File fh, const void *buf, MPI_Status *status) { return file_split_end(fh, SPLIT_WRITE_AT_ALL, buf, status); }
+int MPI_File_write_ordered(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_ordered_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_ordered_begin(MPI_File fh, const void *buf, int count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_WRITE_ORDERED, PTR_SHARED, 0, buf, count, datatype); }
+int MPI_File_write_ordered_begin_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype) { return file_split_begin(fh, SPLIT_WRITE_ORDERED, PTR_SHARED, 0, buf, count, datatype); }
+int MPI_File_write_ordered_end(MPI_File fh, const void *buf, MPI_Status *status) { return file_split_end(fh, SPLIT_WRITE_ORDERED, buf, status); }
+int MPI_File_write_shared(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_File_write_shared_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { MPI_Count done = 0; int err = file_io(fh, 1, PTR_SHARED, 0, (void *)(uintptr_t)buf, count, datatype, &done); file_status(status, done); return err; }
+int MPI_Register_datarep(const char *datarep, MPI_Datarep_conversion_function *read_conversion_fn, MPI_Datarep_conversion_function *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return datarep_register(datarep, read_conversion_fn != NULL || write_conversion_fn != NULL); }
+int MPI_Register_datarep_c(const char *datarep, MPI_Datarep_conversion_function_c *read_conversion_fn, MPI_Datarep_conversion_function_c *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return datarep_register(datarep, read_conversion_fn != NULL || write_conversion_fn != NULL); }
 
 int MPI_Finalize(void) {
     /* MPI-5.0 Section 11.2.4: MPI_Finalize first frees the attributes of MPI_COMM_SELF, in
@@ -4407,8 +4748,6 @@ int MPI_Reduce_scatter_block_init_c(const void *sendbuf, void *recvbuf, MPI_Coun
 int MPI_Reduce_scatter_init(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return coll_persist(COLL_REDUCE_SCATTER, sendbuf, FIRST(recvcounts, 0), 0, datatype, recvbuf, FIRST(recvcounts, 0), 0, datatype, op, 0, comm, request); }
 int MPI_Reduce_scatter_init_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return coll_persist(COLL_REDUCE_SCATTER, sendbuf, FIRST(recvcounts, 0), 0, datatype, recvbuf, FIRST(recvcounts, 0), 0, datatype, op, 0, comm, request); }
 
-int MPI_Register_datarep(const char *datarep, MPI_Datarep_conversion_function *read_conversion_fn, MPI_Datarep_conversion_function *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
-int MPI_Register_datarep_c(const char *datarep, MPI_Datarep_conversion_function_c *read_conversion_fn, MPI_Datarep_conversion_function_c *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Request_free(MPI_Request *request) {
     if (!request || *request == MPI_REQUEST_NULL || greq_stale(*request)) return MPI_ERR_REQUEST;
     int gi = greq_of(*request);
