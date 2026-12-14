@@ -2271,6 +2271,21 @@ static int greq_of(MPI_Request request) {
     return i < num_greqs && greqs[i].live && greqs[i].generation == (int)(v / GREQ_MAX) ? i : -1;
 }
 
+/* Whether a handle lies in the range of generalized requests but names no live one, like a
+ * copy of a request that has been completed or freed. */
+static int greq_stale(MPI_Request request) {
+    intptr_t v = (intptr_t)request - GREQ_OFFSET;
+    return v >= 0 && v < (intptr_t)GREQ_GENERATIONS * GREQ_MAX && greq_of(request) < 0;
+}
+
+/* Check the requests given to a completion or status function: a stale generalized request
+ * gives MPI_ERR_REQUEST. */
+static int requests_check(int n, const MPI_Request *requests) {
+    if (n < 0 || (n > 0 && !requests)) return MPI_ERR_ARG;
+    for (int i = 0; i < n; i++) if (greq_stale(requests[i])) return MPI_ERR_REQUEST;
+    return MPI_SUCCESS;
+}
+
 /* Fill status by the query callback. The callback always gets a valid status, which it
  * may leave partly unset, so the status starts empty. */
 static int greq_query(int i, MPI_Status *status) {
@@ -2345,6 +2360,21 @@ static int request_result(MPI_Request *request, MPI_Status *status, int finish) 
 
 static MPI_Status *status_at(MPI_Status *statuses, int i) {
     return (statuses && statuses != MPI_STATUSES_IGNORE) ? &statuses[i] : MPI_STATUS_IGNORE;
+}
+
+/* The end of a multiple completion or status call with the errors errs of its n statuses
+ * (MPI-5.0 Section 3.7.5). With an error, the call sets the error field of every status and
+ * returns MPI_ERR_IN_STATUS. Otherwise the statuses keep the error fields that their
+ * completions wrote, such as one a query callback set. */
+static int multiple_result(int n, const int *errs, MPI_Status *statuses) {
+    int failed = 0;
+    for (int i = 0; i < n; i++) if (errs[i] != MPI_SUCCESS) failed = 1;
+    if (!failed) return MPI_SUCCESS;
+    for (int i = 0; i < n; i++) {
+        MPI_Status *st = status_at(statuses, i);
+        if (st != MPI_STATUS_IGNORE) st->MPI_ERROR = errs[i];
+    }
+    return MPI_ERR_IN_STATUS;
 }
 
 /* The error that a wait returns for a request that only a later call could complete. */
@@ -2705,12 +2735,13 @@ static int buffer_attach(enum buffer_scope scope, intptr_t owner, void *buffer, 
     return MPI_SUCCESS;
 }
 
-/* Detach the buffer and return its address and size; detaching when no buffer is attached
- * gives MPI_ERR_BUFFER. */
+/* Detach the buffer and return its address and size. The standard leaves a detach without
+ * an attached buffer open; the stub returns a null address and size 0, so that cleanup code
+ * may detach unconditionally. */
 static int buffer_detach(enum buffer_scope scope, intptr_t owner, void *buffer_addr, MPI_Count *size) {
     if (!buffer_addr) return MPI_ERR_ARG;
     int i = buffer_find(scope, owner);
-    if (i < 0) return MPI_ERR_BUFFER;
+    if (i < 0) { *(void **)buffer_addr = NULL; *size = 0; return MPI_SUCCESS; }
     *(void **)buffer_addr = attached[i].addr;
     *size = attached[i].size;
     attached[i] = attached[--num_attached];
@@ -2835,7 +2866,7 @@ int MPI_Buffer_iflush(MPI_Request *request) { return buffer_iflush(request); }
  * MPI_Wait or MPI_Test call that completes the request sets the cancelled flag in the
  * status. The function leaves matched, collective and persistent requests unchanged. */
 int MPI_Cancel(MPI_Request *request) {
-    if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    if (!request || *request == MPI_REQUEST_NULL || greq_stale(*request)) return MPI_ERR_REQUEST;
     int gi = greq_of(*request);
     if (gi >= 0) {
         MPI_Grequest_cancel_function *cancel_fn = greqs[gi].cancel_fn;
@@ -4379,7 +4410,7 @@ int MPI_Reduce_scatter_init_c(const void *sendbuf, void *recvbuf, const MPI_Coun
 int MPI_Register_datarep(const char *datarep, MPI_Datarep_conversion_function *read_conversion_fn, MPI_Datarep_conversion_function *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Register_datarep_c(const char *datarep, MPI_Datarep_conversion_function_c *read_conversion_fn, MPI_Datarep_conversion_function_c *write_conversion_fn, MPI_Datarep_extent_function *dtype_file_extent_fn, void *extra_state) { return MPI_SUCCESS; }
 int MPI_Request_free(MPI_Request *request) {
-    if (!request || *request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    if (!request || *request == MPI_REQUEST_NULL || greq_stale(*request)) return MPI_ERR_REQUEST;
     int gi = greq_of(*request);
     if (gi >= 0) {
         /* The free callback runs at the later of MPI_Request_free and
@@ -4420,6 +4451,7 @@ int MPI_Request_free(MPI_Request *request) {
 }
 int MPI_Request_get_status(MPI_Request request, int *flag, MPI_Status *status) {
     if (!flag) return MPI_ERR_ARG;
+    if (greq_stale(request)) return MPI_ERR_REQUEST;
     enum req_state st = request_state(request);
     *flag = st != REQ_PENDING;
     if (st == REQ_INACTIVE) set_empty_status(status);
@@ -4427,23 +4459,26 @@ int MPI_Request_get_status(MPI_Request request, int *flag, MPI_Status *status) {
     return MPI_SUCCESS;
 }
 int MPI_Request_get_status_all(int count, const MPI_Request array_of_requests[], int *flag, MPI_Status *array_of_statuses) {
-    if (!flag || count < 0) return MPI_ERR_ARG;
+    if (!flag) return MPI_ERR_ARG;
+    int err = requests_check(count, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
     *flag = 1;
     for (int i = 0; i < count; i++) if (request_state(array_of_requests[i]) == REQ_PENDING) *flag = 0;
-    if (!*flag) return MPI_SUCCESS;
-    /* An error of one request is reported in its status (Section 3.7.5). */
-    int failed = 0;
+    if (!*flag || count == 0) return MPI_SUCCESS;
+    int *errs = (int *)malloc((size_t)count * sizeof(int));
+    if (!errs) return MPI_ERR_NO_MEM;
     for (int i = 0; i < count; i++) {
         int f;
-        MPI_Status *st = status_at(array_of_statuses, i);
-        int err = MPI_Request_get_status(array_of_requests[i], &f, st);
-        if (err != MPI_SUCCESS) failed = 1;
-        if (st != MPI_STATUS_IGNORE) st->MPI_ERROR = err;
+        errs[i] = MPI_Request_get_status(array_of_requests[i], &f, status_at(array_of_statuses, i));
     }
-    return failed ? MPI_ERR_IN_STATUS : MPI_SUCCESS;
+    err = multiple_result(count, errs, array_of_statuses);
+    free(errs);
+    return err;
 }
 int MPI_Request_get_status_any(int count, const MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) {
-    if (!flag || !indx || count < 0) return MPI_ERR_ARG;
+    if (!flag || !indx) return MPI_ERR_ARG;
+    int err = requests_check(count, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
     int active = 0;
     for (int i = 0; i < count; i++) {
         enum req_state st = request_state(array_of_requests[i]);
@@ -4457,8 +4492,12 @@ int MPI_Request_get_status_any(int count, const MPI_Request array_of_requests[],
     return MPI_SUCCESS;
 }
 int MPI_Request_get_status_some(int incount, const MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status *array_of_statuses) {
-    if (!outcount || incount < 0) return MPI_ERR_ARG;
-    int active = 0, n = 0, failed = 0;
+    if (!outcount) return MPI_ERR_ARG;
+    int err = requests_check(incount, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
+    int *errs = (int *)malloc((size_t)(incount > 0 ? incount : 1) * sizeof(int));
+    if (!errs) return MPI_ERR_NO_MEM;
+    int active = 0, n = 0;
     for (int i = 0; i < incount; i++) {
         enum req_state st = request_state(array_of_requests[i]);
         if (st == REQ_INACTIVE) continue;
@@ -4466,14 +4505,13 @@ int MPI_Request_get_status_some(int incount, const MPI_Request array_of_requests
         if (st != REQ_DONE) continue;
         int f;
         array_of_indices[n] = i;
-        MPI_Status *status = status_at(array_of_statuses, n);
-        int err = MPI_Request_get_status(array_of_requests[i], &f, status);
-        if (err != MPI_SUCCESS) failed = 1;
-        if (status != MPI_STATUS_IGNORE) status->MPI_ERROR = err;
+        errs[n] = MPI_Request_get_status(array_of_requests[i], &f, status_at(array_of_statuses, n));
         n++;
     }
     *outcount = active ? n : MPI_UNDEFINED;
-    return failed ? MPI_ERR_IN_STATUS : MPI_SUCCESS;
+    err = multiple_result(n, errs, array_of_statuses);
+    free(errs);
+    return err;
 }
 
 int MPI_Rget(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_get(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win) : MPI_ERR_ARG, request); }
@@ -4610,7 +4648,10 @@ int MPI_Ssend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, in
 
 int MPI_Start(MPI_Request *request) {
     int err = MPI_SUCCESS;
-    if(request && *request != MPI_REQUEST_NULL) {
+    if (!request) return MPI_ERR_ARG;
+    /* MPI_REQUEST_NULL is not a persistent request either. */
+    if (*request == MPI_REQUEST_NULL) return MPI_ERR_REQUEST;
+    {
         int rid = (int)(intptr_t)*request;
         /* Only a persistent request can be started (Section 3.9). */
         if(rid < PERSIST_ID_OFFSET || rid >= PERSIST_ID_OFFSET + MAX_PERSIST_REQ) return MPI_ERR_REQUEST;
@@ -4634,6 +4675,7 @@ int MPI_Start(MPI_Request *request) {
     return err;
 }
 int MPI_Startall(int count, MPI_Request array_of_requests[]) {
+    if (count < 0 || (count > 0 && !array_of_requests)) return MPI_ERR_ARG;
     int first_err = MPI_SUCCESS;
     for (int i = 0; i < count; i++) {
         int err = MPI_Start(&array_of_requests[i]);
@@ -4663,18 +4705,23 @@ int MPI_Status_set_tag(MPI_Status *status, int tag) { if(status)status->MPI_TAG=
 
 int MPI_Test(MPI_Request *request, int *flag, MPI_Status *status) {
     if (!request || !flag) return MPI_ERR_ARG;
+    if (greq_stale(*request)) return MPI_ERR_REQUEST;
     *flag = request_state(*request) != REQ_PENDING;
     return *flag ? MPI_Wait(request, status) : MPI_SUCCESS;
 }
 int MPI_Test_cancelled(const MPI_Status *status, int *flag) { if(flag)*flag=status?status->MPI_internal[STATUS_CANCELLED_IDX]:0; return MPI_SUCCESS; }
 int MPI_Testall(int count, MPI_Request array_of_requests[], int *flag, MPI_Status array_of_statuses[]) {
-    if (!flag || count < 0) return MPI_ERR_ARG;
+    if (!flag) return MPI_ERR_ARG;
+    int err = requests_check(count, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
     *flag = 1;
     for (int i = 0; i < count; i++) if (request_state(array_of_requests[i]) == REQ_PENDING) *flag = 0;
     return *flag ? MPI_Waitall(count, array_of_requests, array_of_statuses) : MPI_SUCCESS;
 }
 int MPI_Testany(int count, MPI_Request array_of_requests[], int *indx, int *flag, MPI_Status *status) {
-    if (!indx || !flag || count < 0) return MPI_ERR_ARG;
+    if (!indx || !flag) return MPI_ERR_ARG;
+    int err = requests_check(count, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
     int active = 0;
     for (int i = 0; i < count; i++) {
         enum req_state st = request_state(array_of_requests[i]);
@@ -4688,21 +4735,25 @@ int MPI_Testany(int count, MPI_Request array_of_requests[], int *indx, int *flag
     return MPI_SUCCESS;
 }
 int MPI_Testsome(int incount, MPI_Request array_of_requests[], int *outcount, int array_of_indices[], MPI_Status array_of_statuses[]) {
-    if (!outcount || incount < 0) return MPI_ERR_ARG;
-    int active = 0, n = 0, failed = 0;
+    if (!outcount) return MPI_ERR_ARG;
+    int err = requests_check(incount, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
+    int *errs = (int *)malloc((size_t)(incount > 0 ? incount : 1) * sizeof(int));
+    if (!errs) return MPI_ERR_NO_MEM;
+    int active = 0, n = 0;
     for (int i = 0; i < incount; i++) {
         enum req_state st = request_state(array_of_requests[i]);
         if (st == REQ_INACTIVE) continue;
         active = 1;
         if (st != REQ_DONE) continue;
         MPI_Status *s = status_at(array_of_statuses, n);
-        array_of_indices[n++] = i;
-        int err = MPI_Wait(&array_of_requests[i], s);
-        if (err != MPI_SUCCESS) failed = 1;
-        if (s != MPI_STATUS_IGNORE) s->MPI_ERROR = err;
+        array_of_indices[n] = i;
+        errs[n++] = MPI_Wait(&array_of_requests[i], s);
     }
     *outcount = active ? n : MPI_UNDEFINED;
-    return failed ? MPI_ERR_IN_STATUS : MPI_SUCCESS;
+    err = multiple_result(n, errs, array_of_statuses);
+    free(errs);
+    return err;
 }
 
 int MPI_Topo_test(MPI_Comm comm, int *status) {
@@ -5298,6 +5349,7 @@ int MPI_Unpublish_name(const char *service_name, MPI_Info info, const char *port
 
 int MPI_Wait(MPI_Request *request, MPI_Status *status) {
     if (!request) return MPI_ERR_ARG;
+    if (greq_stale(*request)) return MPI_ERR_REQUEST;
     switch (request_state(*request)) {
     case REQ_INACTIVE: set_empty_status(status); return MPI_SUCCESS;
     case REQ_PENDING: return ERR_DEADLOCK;
@@ -5305,17 +5357,16 @@ int MPI_Wait(MPI_Request *request, MPI_Status *status) {
     }
 }
 int MPI_Waitall(int count, MPI_Request array_of_requests[], MPI_Status array_of_statuses[]) {
-    if (count < 0) return MPI_ERR_ARG;
+    int err = requests_check(count, array_of_requests);
+    if (err != MPI_SUCCESS) return err;
     for (int i = 0; i < count; i++) if (request_state(array_of_requests[i]) == REQ_PENDING) return ERR_DEADLOCK;
-    /* An error of one operation is reported in its status (MPI-5.0 Section 3.7.5). */
-    int failed = 0;
-    for (int i = 0; i < count; i++) {
-        MPI_Status *st = status_at(array_of_statuses, i);
-        int err = MPI_Wait(&array_of_requests[i], st);
-        if (err != MPI_SUCCESS) failed = 1;
-        if (st != MPI_STATUS_IGNORE) st->MPI_ERROR = err;
-    }
-    return failed ? MPI_ERR_IN_STATUS : MPI_SUCCESS;
+    if (count == 0) return MPI_SUCCESS;
+    int *errs = (int *)malloc((size_t)count * sizeof(int));
+    if (!errs) return MPI_ERR_NO_MEM;
+    for (int i = 0; i < count; i++) errs[i] = MPI_Wait(&array_of_requests[i], status_at(array_of_statuses, i));
+    err = multiple_result(count, errs, array_of_statuses);
+    free(errs);
+    return err;
 }
 int MPI_Waitany(int count, MPI_Request array_of_requests[], int *indx, MPI_Status *status) {
     int flag = 0;

@@ -22,6 +22,12 @@ static int error_class(int err)
   return cls;
 }
 
+/* Whether a detach result says that no buffer was attached. */
+static int none(int err, void *addr, MPI_Count size)
+{
+  return err == MPI_SUCCESS && addr == NULL && size == 0;
+}
+
 #define SIZE1 (10000 + MPI_BSEND_OVERHEAD)
 #define SIZE2 (20000 + MPI_BSEND_OVERHEAD)
 
@@ -136,8 +142,16 @@ static void test_stub(void)
   void *addr = NULL;
   int size = -1;
   MPI_Count csize = -1;
-  /* One buffer per scope; detaching needs an attached buffer. */
-  CHECK(error_class(MPI_Buffer_detach(&addr, &size)) == MPI_ERR_BUFFER);
+  /* One buffer per scope. A detach without an attached buffer returns a null address and
+   * size 0. */
+  addr = buf;
+  size = -1;
+  int err = MPI_Buffer_detach(&addr, &size);
+  CHECK(none(err, addr, size));
+  addr = buf;
+  csize = -1;
+  err = MPI_Buffer_detach_c(&addr, &csize);
+  CHECK(none(err, addr, csize));
   CHECK_MPI(MPI_Buffer_attach(buf, sizeof(buf)));
   CHECK(error_class(MPI_Buffer_attach(buf, sizeof(buf))) == MPI_ERR_BUFFER);
   CHECK(error_class(MPI_Buffer_attach(MPI_BUFFER_AUTOMATIC, 0)) == MPI_ERR_BUFFER);
@@ -162,7 +176,10 @@ static void test_stub(void)
   CHECK(error_class(MPI_Session_detach_buffer_c(MPI_SESSION_NULL, &addr, &csize)) == MPI_ERR_SESSION);
   CHECK(error_class(MPI_Session_flush_buffer(MPI_SESSION_NULL)) == MPI_ERR_SESSION);
   CHECK(error_class(MPI_Session_iflush_buffer(MPI_SESSION_NULL, &req)) == MPI_ERR_SESSION);
-  CHECK(error_class(MPI_Comm_detach_buffer(MPI_COMM_WORLD, &addr, &size)) == MPI_ERR_BUFFER);
+  addr = buf;
+  size = -1;
+  err = MPI_Comm_detach_buffer(MPI_COMM_WORLD, &addr, &size);
+  CHECK(none(err, addr, size));
   CHECK_MPI(MPI_Comm_attach_buffer(MPI_COMM_SELF, buf, 8));
   CHECK(error_class(MPI_Comm_attach_buffer_c(MPI_COMM_SELF, buf, 8)) == MPI_ERR_BUFFER);
   CHECK_MPI(MPI_Comm_detach_buffer(MPI_COMM_SELF, &addr, &size));
@@ -174,7 +191,10 @@ static void test_stub(void)
   CHECK_MPI(MPI_Comm_attach_buffer(dup, buf, 8));
   CHECK_MPI(MPI_Comm_free(&dup));
   CHECK_MPI(MPI_Comm_dup(MPI_COMM_WORLD, &dup));
-  CHECK(error_class(MPI_Comm_detach_buffer(dup, &addr, &size)) == MPI_ERR_BUFFER);
+  addr = buf;
+  size = -1;
+  err = MPI_Comm_detach_buffer(dup, &addr, &size);
+  CHECK(none(err, addr, size));
   CHECK_MPI(MPI_Comm_free(&dup));
   MPI_Session session;
   CHECK_MPI(MPI_Session_init(MPI_INFO_NULL, MPI_ERRORS_RETURN, &session));
@@ -182,7 +202,10 @@ static void test_stub(void)
   CHECK(error_class(MPI_Session_attach_buffer(session, buf, 8)) == MPI_ERR_BUFFER);
   CHECK_MPI(MPI_Session_finalize(&session));
   CHECK_MPI(MPI_Session_init(MPI_INFO_NULL, MPI_ERRORS_RETURN, &session));
-  CHECK(error_class(MPI_Session_detach_buffer(session, &addr, &size)) == MPI_ERR_BUFFER);
+  addr = buf;
+  size = -1;
+  err = MPI_Session_detach_buffer(session, &addr, &size);
+  CHECK(none(err, addr, size));
   CHECK_MPI(MPI_Session_finalize(&session));
 
   /* The size given with MPI_BUFFER_AUTOMATIC is irrelevant; the stub returns 0. */
@@ -207,12 +230,18 @@ static void test_stub(void)
     if (dup == first)
     {
       reused = 1;
-      CHECK(error_class(MPI_Comm_detach_buffer(dup, &addr, &size)) == MPI_ERR_BUFFER);
+      addr = buf;
+  size = -1;
+  err = MPI_Comm_detach_buffer(dup, &addr, &size);
+  CHECK(none(err, addr, size));
     }
     if ((intptr_t)dup == (intptr_t)session)
     {
       same_value = 1;
-      CHECK(error_class(MPI_Comm_detach_buffer(dup, &addr, &size)) == MPI_ERR_BUFFER);
+      addr = buf;
+  size = -1;
+  err = MPI_Comm_detach_buffer(dup, &addr, &size);
+  CHECK(none(err, addr, size));
     }
     CHECK_MPI(MPI_Comm_free(&dup));
   }
