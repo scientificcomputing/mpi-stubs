@@ -89,6 +89,16 @@ mpi_stubs_add_test_executable(test_p2p_deadlock test_p2p_deadlock.c)
 add_test(NAME PointToPointDeadlock COMMAND test_p2p_deadlock)
 set_tests_properties(PointToPointDeadlock PROPERTIES LABELS "stub")
 
+# Datatypes: the sizes of the predefined datatypes, the type maps, envelopes and contents
+# of the constructors, packing, "external32", and messages, collectives, persistent requests
+# and file I/O with datatypes that have gaps. Portable: the test needs one process and sets
+# MPI_ERRORS_RETURN. Datatype.stub also checks the stub's answers to erroneous calls and the
+# alignment of the 16-byte Fortran types, which the standard leaves open.
+mpi_stubs_add_test_executable(test_datatype test_datatype.c)
+add_test(NAME Datatype COMMAND test_datatype)
+add_test(NAME Datatype.stub COMMAND test_datatype stub)
+set_tests_properties(Datatype.stub PROPERTIES LABELS "stub")
+
 # MPI_Comm_spawn and MPI_Comm_spawn_multiple fail with MPI_ERR_SPAWN.
 # Stub-specific: another MPI may start the processes.
 mpi_stubs_add_test_executable(test_spawn test_spawn.c)

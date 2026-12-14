@@ -1,5 +1,9 @@
 #include "mpi.h"
+#include <float.h>
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <wchar.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -632,52 +636,617 @@ static int attr_copy_all(int kind, intptr_t oldhandle, intptr_t newhandle) {
     return err;
 }
 
-/* --- Data Types --- */
-#define MAX_CUSTOM_TYPES 65536
-static MPI_Count custom_type_sizes[MAX_CUSTOM_TYPES] = {0};
-static MPI_Aint custom_type_lbs[MAX_CUSTOM_TYPES] = {0};
-static MPI_Aint custom_type_extents[MAX_CUSTOM_TYPES] = {0};
-static MPI_Aint custom_type_true_lbs[MAX_CUSTOM_TYPES] = {0};
-static int type_active[MAX_CUSTOM_TYPES] = {0};
-static int next_type_id = HANDLE_OFFSET;
+/* --- Datatypes --- */
+/* Every datatype, predefined or derived, is described by a struct dtype. It holds the type
+ * map in a compact form, and for a derived datatype also the arguments of its constructor,
+ * which MPI_Type_get_envelope and MPI_Type_get_contents return (MPI-5.0 Section 5.1.13).
+ * The type map is one of three layouts:
+ *   - basic: one element of a predefined type;
+ *   - vector: count blocks of blocklen copies of one child type, stride bytes apart;
+ *   - blocks: nblocks blocks, block j holding blens[j] copies of children[j] at disps[j].
+ * Within a block, the copies of a child follow one another at the child's extent. Every
+ * constructor maps to one of these layouts. Subarrays and distributed arrays use one blocks
+ * layout per dimension, nested from the innermost dimension out.
+ *
+ * Datatypes are reference counted. The user's handle holds one reference until
+ * MPI_Type_free, and so does every datatype built on it, every pending receive into it and
+ * every handle that MPI_Type_get_contents returns. The entry is reused only when the count
+ * drops to zero, so a datatype freed while still in use keeps working (Section 5.1.9).
+ *
+ * The sizes of the C types come from the compiler, so they are right on LP64, LLP64 and
+ * wasm32 alike. The Fortran types have the sizes of gfortran's defaults: INTEGER, REAL and
+ * LOGICAL take 4 bytes, DOUBLE PRECISION 8. */
+enum type_layout { LAYOUT_BASIC, LAYOUT_VECTOR, LAYOUT_BLOCKS };
+/* How MPI_Pack_external converts a basic element to "external32" (Section 14.5.2). */
+enum ext_kind { EXT_BYTES, EXT_SIGNED, EXT_UNSIGNED, EXT_FLOAT, EXT_LONG_DOUBLE };
 
-static int get_type_size(MPI_Datatype type) {
-    if (type == MPI_DATATYPE_NULL) return 0;
-    int id = (int)(intptr_t)type;
-    if ((id & 0xFF000000) == 0x4c000000) return (id & 0xFF00) >> 8;
-    switch(id) {
-        case 519: case 542: case 576: case 577: case 579: case 580: case 581: case 583: case 1: case 8: case 9: case 12: case 102: case 2: return 1;
-        case 520: case 524: case 584: case 585: return 2;
-        case 521: case 525: case 528: case 537: case 538: case 568: case 569: case 572: case 592: case 593: case 13: case 100: case 7: case 3: case 4: return 4;
-        case 513: case 514: case 515: case 522: case 523: case 526: case 527: case 530: case 531: case 532: case 539: case 540: case 552: case 555: case 560: case 562: case 600: case 601: case 5: case 6: case 14: case 101: case 17: case 18: return 8;
-        case 534: case 535: case 541: case 553: case 554: case 561: case 19: return 16;
-        case 544: return sizeof(long double);
-        case 548: case 549: return 2 * sizeof(long double);
-        case 557: return sizeof(long double) + sizeof(int);
-    }
-    if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) return custom_type_sizes[id];
-    return 4;
+struct dtype {
+    MPI_Datatype handle;
+    int slot;              /* index in derived_types, or -1 for a named predefined datatype */
+    int refs;
+    /* The handles the user holds: one from the constructor and one from each
+     * MPI_Type_get_contents that returned it. When MPI_Type_free frees the last, the
+     * attributes and the name go. */
+    int user_refs;
+    int predefined;        /* named or unnamed predefined: MPI_Type_free fails */
+    int committed;
+    /* The constructor arguments that MPI_Type_get_contents returns. */
+    int combiner;
+    int large;             /* made by a large-count (_c) constructor */
+    MPI_Count ni, na, nc, nd;
+    int *ints;
+    MPI_Aint *addrs;
+    MPI_Count *counts;
+    MPI_Datatype *types;
+    /* The type map. */
+    MPI_Count size;        /* bytes of data in one copy */
+    MPI_Count ext_size;    /* bytes of one copy in "external32" */
+    MPI_Count nelems;      /* basic elements in one copy */
+    MPI_Aint lb, ub, true_lb, true_ub;
+    int align;             /* the largest alignment of a basic element */
+    int markers;           /* the bounds were set explicitly: resized, subarray or darray */
+    int dense;             /* the data of one copy fill [true_lb, true_ub) in type-map order */
+    struct dtype *basic;   /* the type of every basic element, or NULL if they differ */
+    enum type_layout layout;
+    enum ext_kind ext;     /* basic: how each of the parts (2 for complex) is converted */
+    int parts;
+    MPI_Count count, blocklen;  /* vector */
+    MPI_Aint stride;
+    MPI_Count nblocks;          /* blocks; a vector has one child */
+    MPI_Aint *disps;
+    MPI_Count *blens;
+    struct dtype **children;
+};
+
+/* The named predefined datatypes have the handles 0x201 to 0x2ff. */
+#define PREDEF_FIRST 0x201
+#define PREDEF_END 0x300
+static struct dtype predef_types[PREDEF_END - PREDEF_FIRST];
+static int predef_ready = 0;
+/* The pair types (MPI_FLOAT_INT and so on) are predefined, but their type map has two
+ * elements, which these arrays hold. */
+#define NUM_PAIRS 9
+static struct dtype *pair_children[NUM_PAIRS][2];
+static MPI_Aint pair_disps[NUM_PAIRS][2];
+static MPI_Count pair_blens[NUM_PAIRS][2];
+static int num_pairs = 0;
+/* Derived and unnamed predefined datatypes: entry i has the handle TYPE_OFFSET + i. */
+#define TYPE_OFFSET HANDLE_OFFSET
+static struct dtype **derived_types = NULL;
+static int num_derived = 0, derived_cap = 0, next_derived = 0;
+
+static void type_finish(struct dtype *t);
+
+static void set_basic(MPI_Datatype h, size_t size, size_t align, MPI_Count ext_size, enum ext_kind ext, int parts) {
+    struct dtype *t = &predef_types[(intptr_t)h - PREDEF_FIRST];
+    t->handle = h; t->slot = -1; t->refs = 1; t->predefined = 1; t->committed = 1;
+    t->combiner = MPI_COMBINER_NAMED;
+    t->layout = LAYOUT_BASIC; t->ext = ext; t->parts = parts;
+    t->size = (MPI_Count)size; t->ext_size = ext_size; t->nelems = 1;
+    t->lb = 0; t->ub = (MPI_Aint)size; t->true_lb = 0; t->true_ub = (MPI_Aint)size;
+    t->align = (int)align; t->dense = 1; t->basic = t;
 }
 
-static MPI_Aint get_type_true_lb(MPI_Datatype type) {
-    int id = (int)(intptr_t)type;
-    return (type == MPI_DATATYPE_NULL) ? 0 : ((id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) ? custom_type_true_lbs[id] : 0);
+/* A pair type: a value at offset 0 and an index at offset index_at, with the extent of the
+ * C struct that holds both. */
+static void set_pair(MPI_Datatype h, MPI_Datatype value, MPI_Datatype index, size_t index_at, size_t extent) {
+    struct dtype *t = &predef_types[(intptr_t)h - PREDEF_FIRST];
+    int k = num_pairs++;
+    t->handle = h; t->slot = -1; t->refs = 1; t->predefined = 1; t->committed = 1;
+    t->combiner = MPI_COMBINER_NAMED;
+    t->layout = LAYOUT_BLOCKS; t->nblocks = 2;
+    t->children = pair_children[k]; t->disps = pair_disps[k]; t->blens = pair_blens[k];
+    t->children[0] = &predef_types[(intptr_t)value - PREDEF_FIRST];
+    t->children[1] = &predef_types[(intptr_t)index - PREDEF_FIRST];
+    t->disps[0] = 0; t->disps[1] = (MPI_Aint)index_at;
+    t->blens[0] = t->blens[1] = 1;
+    type_finish(t);
+    t->ub = (MPI_Aint)extent;
 }
-static MPI_Aint get_type_extent(MPI_Datatype type) {
-    int id = (int)(intptr_t)type;
-    return (type == MPI_DATATYPE_NULL) ? 0 : ((id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) ? custom_type_extents[id] : get_type_size(type));
+
+#define BASIC(h, T, ext_size, ext) set_basic(h, sizeof(T), _Alignof(T), ext_size, ext, 1)
+#define COMPLEX(h, T, ext_size, ext) set_basic(h, 2 * sizeof(T), _Alignof(T), ext_size, ext, 2)
+/* The fixed-size Fortran types are aligned to their size, or to the size of one part for a
+ * complex type, as gfortran aligns them; REAL16 and INTEGER16 take 16 bytes. */
+#define FIXED(h, n, ext) set_basic(h, n, n, n, ext, 1)
+#define FIXED_COMPLEX(h, n, ext) set_basic(h, n, (n) / 2, n, ext, 2)
+#define PAIR(h, V, I, value, index) do { struct pair_layout { V v; I i; }; \
+    set_pair(h, value, index, offsetof(struct pair_layout, i), sizeof(struct pair_layout)); } while (0)
+
+static void types_init(void) {
+    predef_ready = 1;
+    BASIC(MPI_AINT, MPI_Aint, 8, EXT_SIGNED);
+    BASIC(MPI_COUNT, MPI_Count, 8, EXT_SIGNED);
+    BASIC(MPI_OFFSET, MPI_Offset, 8, EXT_SIGNED);
+    FIXED(MPI_PACKED, 1, EXT_BYTES);
+    FIXED(MPI_BYTE, 1, EXT_BYTES);
+    BASIC(MPI_CHAR, char, 1, EXT_BYTES);
+    BASIC(MPI_SIGNED_CHAR, signed char, 1, EXT_SIGNED);
+    BASIC(MPI_UNSIGNED_CHAR, unsigned char, 1, EXT_UNSIGNED);
+    BASIC(MPI_WCHAR, wchar_t, 2, EXT_UNSIGNED);
+    BASIC(MPI_SHORT, short, 2, EXT_SIGNED);
+    BASIC(MPI_INT, int, 4, EXT_SIGNED);
+    BASIC(MPI_LONG, long, 4, EXT_SIGNED);
+    BASIC(MPI_LONG_LONG, long long, 8, EXT_SIGNED);
+    BASIC(MPI_UNSIGNED_SHORT, unsigned short, 2, EXT_UNSIGNED);
+    BASIC(MPI_UNSIGNED, unsigned, 4, EXT_UNSIGNED);
+    BASIC(MPI_UNSIGNED_LONG, unsigned long, 4, EXT_UNSIGNED);
+    BASIC(MPI_UNSIGNED_LONG_LONG, unsigned long long, 8, EXT_UNSIGNED);
+    BASIC(MPI_FLOAT, float, 4, EXT_FLOAT);
+    BASIC(MPI_DOUBLE, double, 8, EXT_FLOAT);
+    BASIC(MPI_LONG_DOUBLE, long double, 16, EXT_LONG_DOUBLE);
+    COMPLEX(MPI_C_FLOAT_COMPLEX, float, 8, EXT_FLOAT);
+    COMPLEX(MPI_CXX_FLOAT_COMPLEX, float, 8, EXT_FLOAT);
+    COMPLEX(MPI_C_DOUBLE_COMPLEX, double, 16, EXT_FLOAT);
+    COMPLEX(MPI_CXX_DOUBLE_COMPLEX, double, 16, EXT_FLOAT);
+    COMPLEX(MPI_C_LONG_DOUBLE_COMPLEX, long double, 32, EXT_LONG_DOUBLE);
+    COMPLEX(MPI_CXX_LONG_DOUBLE_COMPLEX, long double, 32, EXT_LONG_DOUBLE);
+    BASIC(MPI_C_BOOL, _Bool, 1, EXT_UNSIGNED);
+    BASIC(MPI_CXX_BOOL, _Bool, 1, EXT_UNSIGNED);
+    BASIC(MPI_INT8_T, int8_t, 1, EXT_SIGNED);
+    BASIC(MPI_INT16_T, int16_t, 2, EXT_SIGNED);
+    BASIC(MPI_INT32_T, int32_t, 4, EXT_SIGNED);
+    BASIC(MPI_INT64_T, int64_t, 8, EXT_SIGNED);
+    BASIC(MPI_UINT8_T, uint8_t, 1, EXT_UNSIGNED);
+    BASIC(MPI_UINT16_T, uint16_t, 2, EXT_UNSIGNED);
+    BASIC(MPI_UINT32_T, uint32_t, 4, EXT_UNSIGNED);
+    BASIC(MPI_UINT64_T, uint64_t, 8, EXT_UNSIGNED);
+    FIXED(MPI_CHARACTER, 1, EXT_BYTES);
+    FIXED(MPI_LOGICAL, 4, EXT_UNSIGNED);
+    FIXED(MPI_INTEGER, 4, EXT_SIGNED);
+    FIXED(MPI_REAL, 4, EXT_FLOAT);
+    FIXED(MPI_DOUBLE_PRECISION, 8, EXT_FLOAT);
+    FIXED_COMPLEX(MPI_COMPLEX, 8, EXT_FLOAT);
+    FIXED_COMPLEX(MPI_DOUBLE_COMPLEX, 16, EXT_FLOAT);
+    FIXED(MPI_LOGICAL1, 1, EXT_UNSIGNED);
+    FIXED(MPI_LOGICAL2, 2, EXT_UNSIGNED);
+    FIXED(MPI_LOGICAL4, 4, EXT_UNSIGNED);
+    FIXED(MPI_LOGICAL8, 8, EXT_UNSIGNED);
+    FIXED(MPI_LOGICAL16, 16, EXT_UNSIGNED);
+    FIXED(MPI_INTEGER1, 1, EXT_SIGNED);
+    FIXED(MPI_INTEGER2, 2, EXT_SIGNED);
+    FIXED(MPI_INTEGER4, 4, EXT_SIGNED);
+    FIXED(MPI_INTEGER8, 8, EXT_SIGNED);
+    FIXED(MPI_INTEGER16, 16, EXT_SIGNED);
+    FIXED(MPI_REAL2, 2, EXT_FLOAT);
+    FIXED(MPI_REAL4, 4, EXT_FLOAT);
+    FIXED(MPI_REAL8, 8, EXT_FLOAT);
+    FIXED(MPI_REAL16, 16, EXT_FLOAT);
+    FIXED_COMPLEX(MPI_COMPLEX4, 4, EXT_FLOAT);
+    FIXED_COMPLEX(MPI_COMPLEX8, 8, EXT_FLOAT);
+    FIXED_COMPLEX(MPI_COMPLEX16, 16, EXT_FLOAT);
+    FIXED_COMPLEX(MPI_COMPLEX32, 32, EXT_FLOAT);
+    PAIR(MPI_FLOAT_INT, float, int, MPI_FLOAT, MPI_INT);
+    PAIR(MPI_DOUBLE_INT, double, int, MPI_DOUBLE, MPI_INT);
+    PAIR(MPI_LONG_INT, long, int, MPI_LONG, MPI_INT);
+    PAIR(MPI_2INT, int, int, MPI_INT, MPI_INT);
+    PAIR(MPI_SHORT_INT, short, int, MPI_SHORT, MPI_INT);
+    PAIR(MPI_LONG_DOUBLE_INT, long double, int, MPI_LONG_DOUBLE, MPI_INT);
+    PAIR(MPI_2REAL, float, float, MPI_REAL, MPI_REAL);
+    PAIR(MPI_2DOUBLE_PRECISION, double, double, MPI_DOUBLE_PRECISION, MPI_DOUBLE_PRECISION);
+    PAIR(MPI_2INTEGER, int32_t, int32_t, MPI_INTEGER, MPI_INTEGER);
 }
-static MPI_Aint get_type_lb(MPI_Datatype type) {
-    int id = (int)(intptr_t)type;
-    return (type == MPI_DATATYPE_NULL) ? 0 : ((id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) ? custom_type_lbs[id] : 0);
-}
-static int allocate_type_id() {
-    for(int i=0; i < MAX_CUSTOM_TYPES; i++) {
-        int id = next_type_id++;
-        if(next_type_id >= MAX_CUSTOM_TYPES) next_type_id = HANDLE_OFFSET;
-        if(!type_active[id]) { type_active[id] = 1; return id; }
+#undef BASIC
+#undef COMPLEX
+#undef FIXED
+#undef FIXED_COMPLEX
+#undef PAIR
+
+/* The datatype with handle h, or NULL if h is not a valid datatype. */
+static struct dtype *type_get(MPI_Datatype h) {
+    intptr_t id = (intptr_t)h;
+    if (id >= PREDEF_FIRST && id < PREDEF_END) {
+        if (!predef_ready) types_init();
+        struct dtype *t = &predef_types[id - PREDEF_FIRST];
+        return t->refs ? t : NULL;
     }
-    return HANDLE_OFFSET;
+    id -= TYPE_OFFSET;
+    return id >= 0 && id < num_derived ? derived_types[id] : NULL;
+}
+
+static void type_ref(struct dtype *t) { if (t->slot >= 0) t->refs++; }
+
+static void type_release(struct dtype *t) {
+    if (!t || t->slot < 0 || --t->refs > 0) return;
+    MPI_Count nchildren = t->layout == LAYOUT_BLOCKS ? t->nblocks : 1;
+    for (MPI_Count j = 0; j < nchildren; j++) type_release(t->children[j]);
+    for (MPI_Count j = 0; j < t->nd; j++) type_release(type_get(t->types[j]));
+    derived_types[t->slot] = NULL;
+    free(t->children); free(t->disps); free(t->blens);
+    free(t->ints); free(t->addrs); free(t->counts); free(t->types);
+    free(t);
+}
+
+/* A new derived datatype with room for nblocks children, or NULL if memory runs out. */
+static struct dtype *type_alloc(enum type_layout layout, MPI_Count nblocks) {
+    if (nblocks < 0 || (uint64_t)nblocks > SIZE_MAX / sizeof(MPI_Count)) return NULL;
+    size_t n = nblocks > 0 ? (size_t)nblocks : 1;
+    int i = -1;
+    for (int k = 0; k < num_derived && i < 0; k++) {
+        int j = (next_derived + k) % num_derived;
+        if (!derived_types[j]) i = j;
+    }
+    if (i < 0) {
+        if (num_derived == INT_MAX - TYPE_OFFSET) return NULL;
+        if (grow_array((void **)&derived_types, &derived_cap, num_derived + 1, sizeof(*derived_types)) != MPI_SUCCESS) return NULL;
+        i = num_derived;
+        derived_types[i] = NULL;
+    }
+    struct dtype *t = (struct dtype *)calloc(1, sizeof(*t));
+    if (t) t->children = (struct dtype **)calloc(n, sizeof(*t->children));
+    if (t && layout == LAYOUT_BLOCKS) {
+        t->disps = (MPI_Aint *)calloc(n, sizeof(*t->disps));
+        t->blens = (MPI_Count *)calloc(n, sizeof(*t->blens));
+    }
+    if (!t || !t->children || (layout == LAYOUT_BLOCKS && (!t->disps || !t->blens))) {
+        if (t) { free(t->children); free(t->disps); free(t->blens); }
+        free(t);
+        return NULL;
+    }
+    if (i == num_derived) num_derived++;
+    t->handle = (MPI_Datatype)(intptr_t)(TYPE_OFFSET + i);
+    t->slot = i;
+    t->refs = 1;
+    t->layout = layout;
+    t->nblocks = layout == LAYOUT_BLOCKS ? nblocks : 1;
+    derived_types[i] = t;
+    next_derived = i + 1;
+    return t;
+}
+
+/* Make block j of t hold blen copies of c at disp bytes. */
+static void set_block(struct dtype *t, MPI_Count j, MPI_Aint disp, MPI_Count blen, struct dtype *c) {
+    t->disps[j] = disp;
+    t->blens[j] = blen;
+    t->children[j] = c;
+    type_ref(c);
+}
+
+/* Compute the size, the bounds and the flags of t from its layout. An empty block does not
+ * count, nor does a block of a child without data, unless the child has explicit bounds. */
+static void type_finish(struct dtype *t) {
+    int any = 0, any_data = 0, mixed = 0;
+    MPI_Aint next = 0;
+    t->size = t->ext_size = t->nelems = 0;
+    t->lb = t->ub = t->true_lb = t->true_ub = 0;
+    t->align = 1; t->markers = 0; t->dense = 1; t->basic = NULL;
+    MPI_Count nb = t->layout == LAYOUT_VECTOR ? 1 : t->nblocks;
+    for (MPI_Count j = 0; j < nb; j++) {
+        struct dtype *c = t->children[j];
+        int vector = t->layout == LAYOUT_VECTOR;
+        MPI_Count blen = vector ? t->blocklen : t->blens[j];
+        MPI_Count reps = vector ? t->count : 1; /* copies of the block */
+        MPI_Aint step = vector ? t->stride : 0;
+        MPI_Aint disp = vector ? 0 : t->disps[j];
+        if (c->align > t->align) t->align = c->align;
+        if (c->markers) t->markers = 1;
+        if (blen == 0 || reps == 0) continue;
+        MPI_Aint ex = c->ub - c->lb;
+        MPI_Aint a = (MPI_Aint)(blen - 1) * ex, b = (MPI_Aint)(reps - 1) * step;
+        MPI_Aint lo = disp + (a < 0 ? a : 0) + (b < 0 ? b : 0);
+        MPI_Aint hi = disp + (a > 0 ? a : 0) + (b > 0 ? b : 0);
+        if (c->size > 0 || c->markers) {
+            if (!any || lo + c->lb < t->lb) t->lb = lo + c->lb;
+            if (!any || hi + c->ub > t->ub) t->ub = hi + c->ub;
+            any = 1;
+        }
+        if (c->size == 0) continue;
+        MPI_Count n = blen * reps;
+        t->size += n * c->size;
+        t->ext_size += n * c->ext_size;
+        t->nelems += n * c->nelems;
+        if (!any_data || lo + c->true_lb < t->true_lb) t->true_lb = lo + c->true_lb;
+        if (!any_data || hi + c->true_ub > t->true_ub) t->true_ub = hi + c->true_ub;
+        /* Dense if the copies of c follow one another without gaps, in type-map order. */
+        if (!c->dense || (blen > 1 && ex != c->size) || (reps > 1 && step != (MPI_Aint)(blen * c->size)) ||
+            (any_data && disp + c->true_lb != next))
+            t->dense = 0;
+        next = disp + c->true_lb + (MPI_Aint)(n * c->size);
+        if (!any_data) t->basic = c->basic;
+        else if (t->basic != c->basic) mixed = 1;
+        any_data = 1;
+    }
+    if (mixed) t->basic = NULL;
+}
+
+/* Record the constructor of t, with room for nargs integer, address or count arguments
+ * and ntypes datatypes. A large-count constructor stores every count and address in
+ * counts; the others store counts in ints and addresses in addrs (Section 5.1.13). */
+static int type_set_combiner(struct dtype *t, int combiner, int large, MPI_Count nargs, MPI_Count ntypes) {
+    size_t n = nargs > 0 ? (size_t)nargs : 1, m = ntypes > 0 ? (size_t)ntypes : 1;
+    t->combiner = combiner;
+    t->large = large;
+    t->ints = (int *)malloc(n * sizeof(int));
+    t->addrs = (MPI_Aint *)malloc(n * sizeof(MPI_Aint));
+    t->counts = (MPI_Count *)malloc(n * sizeof(MPI_Count));
+    t->types = (MPI_Datatype *)malloc(m * sizeof(MPI_Datatype));
+    return t->ints && t->addrs && t->counts && t->types ? MPI_SUCCESS : MPI_ERR_NO_MEM;
+}
+/* An argument that is an int in both kinds of constructor, such as ndims or order. */
+static void put_int(struct dtype *t, MPI_Count v) { t->ints[t->ni++] = (int)v; }
+static void put_count(struct dtype *t, MPI_Count v) {
+    if (t->large) t->counts[t->nc++] = v; else t->ints[t->ni++] = (int)v;
+}
+static void put_addr(struct dtype *t, MPI_Count v) {
+    if (t->large) t->counts[t->nc++] = v; else t->addrs[t->na++] = (MPI_Aint)v;
+}
+static void put_type(struct dtype *t, struct dtype *c) { t->types[t->nd++] = c->handle; type_ref(c); }
+
+static MPI_Count get_type_size(MPI_Datatype type) { struct dtype *t = type_get(type); return t ? t->size : 0; }
+static MPI_Aint get_type_true_lb(MPI_Datatype type) { struct dtype *t = type_get(type); return t ? t->true_lb : 0; }
+static MPI_Aint get_type_extent(MPI_Datatype type) { struct dtype *t = type_get(type); return t ? t->ub - t->lb : 0; }
+
+/* Visit the data of count copies of t at base, in type-map order, as runs of contiguous
+ * bytes. fn gets the address and length of each run, and the basic type of its elements
+ * if they all have the same one. With by_element set, every run holds elements of one
+ * basic type. The visit stops when fn returns nonzero. The addresses are computed as
+ * integers: with MPI_BOTTOM, a null pointer, the displacements are absolute addresses,
+ * and adding them to a null pointer is undefined behaviour. */
+struct walk {
+    int (*fn)(struct walk *w, char *addr, MPI_Count bytes, struct dtype *basic);
+    int by_element;
+    int to_packed;     /* copy from the buffer into packed, or back */
+    char *packed;
+    MPI_Count pos, limit;
+    int err;
+};
+static int walk_copies(struct walk *w, struct dtype *t, intptr_t base, MPI_Count count);
+static int walk_one(struct walk *w, struct dtype *t, intptr_t base) {
+    if (t->dense && (t->basic || !w->by_element)) return w->fn(w, (char *)(base + t->true_lb), t->size, t->basic);
+    if (t->layout == LAYOUT_VECTOR) {
+        for (MPI_Count i = 0; i < t->count; i++)
+            if (walk_copies(w, t->children[0], base + (MPI_Aint)i * t->stride, t->blocklen)) return 1;
+    } else if (t->layout == LAYOUT_BLOCKS) {
+        for (MPI_Count j = 0; j < t->nblocks; j++)
+            if (walk_copies(w, t->children[j], base + t->disps[j], t->blens[j])) return 1;
+    }
+    return 0;
+}
+static int walk_copies(struct walk *w, struct dtype *t, intptr_t base, MPI_Count count) {
+    if (t->size == 0 || count == 0) return 0;
+    MPI_Aint ex = t->ub - t->lb;
+    if (t->dense && ex == t->size && (t->basic || !w->by_element))
+        return w->fn(w, (char *)(base + t->true_lb), count * t->size, t->basic);
+    for (MPI_Count i = 0; i < count; i++)
+        if (walk_one(w, t, base + (MPI_Aint)i * ex)) return 1;
+    return 0;
+}
+
+static int copy_run(struct walk *w, char *addr, MPI_Count bytes, struct dtype *basic) {
+    (void)basic;
+    MPI_Count n = bytes < w->limit - w->pos ? bytes : w->limit - w->pos;
+    if (n > 0) {
+        if (w->to_packed) memcpy(w->packed + w->pos, addr, (size_t)n);
+        else memcpy(addr, w->packed + w->pos, (size_t)n);
+    }
+    w->pos += n;
+    return w->pos >= w->limit;
+}
+
+/* Pack count copies of t at buf into packed, stopping after limit bytes. Return the bytes
+ * packed. */
+static MPI_Count type_pack(const void *buf, MPI_Count count, struct dtype *t, void *packed, MPI_Count limit) {
+    struct walk w = { copy_run, 0, 1, (char *)packed, 0, limit, MPI_SUCCESS };
+    if (limit > 0) walk_copies(&w, t, (intptr_t)buf, count);
+    return w.pos;
+}
+/* Unpack the first bytes of packed into count copies of t at buf. */
+static void type_unpack(const void *packed, MPI_Count bytes, void *buf, MPI_Count count, struct dtype *t) {
+    struct walk w = { copy_run, 0, 0, (char *)(uintptr_t)packed, 0, bytes, MPI_SUCCESS };
+    if (bytes > 0) walk_copies(&w, t, (intptr_t)buf, count);
+}
+
+/* Whether count copies of t are one run of bytes starting at the true lower bound. */
+static int type_is_run(const struct dtype *t, MPI_Count count) {
+    return t->dense && (count <= 1 || t->ub - t->lb == t->size);
+}
+
+/* Copy count copies of stype at sbuf into rcount copies of rtype at rbuf, as a message
+ * from one process to itself would: the data go through the type maps, so a datatype with
+ * gaps, such as MPI_DOUBLE_INT, works. The buffers may overlap. If the data do not fit
+ * into the receive buffer, the part that fits is copied and MPI_ERR_TRUNCATE returned. */
+static int typed_copy(const void *sbuf, MPI_Count scount, MPI_Datatype stype, void *rbuf, MPI_Count rcount, MPI_Datatype rtype) {
+    if (scount < 0 || rcount < 0) return MPI_ERR_COUNT;
+    if (scount == 0) return MPI_SUCCESS;
+    struct dtype *s = type_get(stype), *r = rcount > 0 ? type_get(rtype) : NULL;
+    if (!s || (rcount > 0 && !r)) return MPI_ERR_TYPE;
+    MPI_Count bytes = scount * s->size, room = r ? rcount * r->size : 0;
+    int err = bytes > room ? MPI_ERR_TRUNCATE : MPI_SUCCESS;
+    if (bytes > room) bytes = room;
+    if (bytes == 0 || (sbuf == rbuf && s == r)) return err;
+    if (type_is_run(s, scount) && type_is_run(r, rcount)) {
+        memmove((void *)((intptr_t)rbuf + r->true_lb), (const void *)((intptr_t)sbuf + s->true_lb), (size_t)bytes);
+        return err;
+    }
+    void *tmp = malloc((size_t)bytes);
+    if (!tmp) return MPI_ERR_NO_MEM;
+    type_pack(sbuf, scount, s, tmp, bytes);
+    type_unpack(tmp, bytes, rbuf, rcount, r);
+    free(tmp);
+    return err;
+}
+
+/* The number of basic elements in the first bytes of the packed data of t, or -1 if the
+ * bytes end inside a basic element (Section 5.1.11). */
+static MPI_Count elements_in(struct dtype *t, MPI_Count bytes);
+static MPI_Count elements_in_part(struct dtype *t, MPI_Count bytes) { /* bytes < t->size */
+    if (bytes == 0) return 0;
+    if (t->layout == LAYOUT_BASIC) return -1;
+    if (t->layout == LAYOUT_VECTOR) return elements_in(t->children[0], bytes);
+    MPI_Count n = 0;
+    for (MPI_Count j = 0; j < t->nblocks; j++) {
+        struct dtype *c = t->children[j];
+        MPI_Count b = t->blens[j] * c->size;
+        if (bytes < b) {
+            MPI_Count part = elements_in(c, bytes);
+            return part < 0 ? -1 : n + part;
+        }
+        n += t->blens[j] * c->nelems;
+        bytes -= b;
+    }
+    return n;
+}
+static MPI_Count elements_in(struct dtype *t, MPI_Count bytes) {
+    if (t->size == 0) return 0;
+    MPI_Count part = elements_in_part(t, bytes % t->size);
+    return part < 0 ? -1 : bytes / t->size * t->nelems + part;
+}
+/* The number of packed bytes of the first n basic elements of t. */
+static MPI_Count bytes_of_elements(struct dtype *t, MPI_Count n);
+static MPI_Count bytes_of_elements_part(struct dtype *t, MPI_Count n) { /* n < t->nelems */
+    if (n == 0 || t->layout == LAYOUT_BASIC) return 0;
+    if (t->layout == LAYOUT_VECTOR) return bytes_of_elements(t->children[0], n);
+    MPI_Count bytes = 0;
+    for (MPI_Count j = 0; j < t->nblocks; j++) {
+        struct dtype *c = t->children[j];
+        MPI_Count e = t->blens[j] * c->nelems;
+        if (n < e) return bytes + bytes_of_elements(c, n);
+        bytes += t->blens[j] * c->size;
+        n -= e;
+    }
+    return bytes;
+}
+static MPI_Count bytes_of_elements(struct dtype *t, MPI_Count n) {
+    if (t->nelems == 0) return 0;
+    return n / t->nelems * t->size + bytes_of_elements_part(t, n % t->nelems);
+}
+
+/* --- The "external32" representation (MPI-5.0 Section 14.5.2) --- */
+/* Integers and floating-point numbers are big-endian. An integer whose external size
+ * differs from its native size (long, wchar_t, and MPI_Aint on 32-bit targets) keeps its
+ * least significant bytes, extended by its sign. long double becomes an IEEE binary128;
+ * the conversion supports the three formats in use: binary128 itself (aarch64 Linux,
+ * wasm32), the x87 80-bit format (x86), and long double equal to double (macOS on arm64,
+ * Windows). A conversion to a narrower format truncates. */
+#if LDBL_MANT_DIG == 113 || LDBL_MANT_DIG == 64 || LDBL_MANT_DIG == 53
+#define LONG_DOUBLE_EXTERNAL 1
+#else
+#define LONG_DOUBLE_EXTERNAL 0
+#endif
+
+static int host_is_little_endian(void) {
+    const uint16_t one = 1;
+    return *(const unsigned char *)&one == 1;
+}
+/* Copy n bytes from native to big-endian order, or back. */
+static void swap_to_big_endian(unsigned char *dst, const unsigned char *src, size_t n) {
+    if (!host_is_little_endian()) { memcpy(dst, src, n); return; }
+    for (size_t i = 0; i < n; i++) dst[i] = src[n - 1 - i];
+}
+static void put_be64(unsigned char *p, uint64_t v) {
+    for (int i = 7; i >= 0; i--) { p[i] = (unsigned char)v; v >>= 8; }
+}
+static uint64_t get_be64(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = v << 8 | p[i];
+    return v;
+}
+
+static void long_double_to_external(unsigned char *ext, const unsigned char *native) {
+#if LDBL_MANT_DIG == 113
+    swap_to_big_endian(ext, native, 16);
+#elif LDBL_MANT_DIG == 64
+    /* x87: a 64-bit significand with an explicit integer bit, then sign and exponent. The
+     * exponent has the bias of binary128. */
+    uint64_t sig, frac;
+    uint16_t sign_exp;
+    memcpy(&sig, native, 8);
+    memcpy(&sign_exp, native + 8, 2);
+    frac = sig & 0x7fffffffffffffffULL;
+    put_be64(ext, (uint64_t)sign_exp << 48 | frac >> 15);
+    put_be64(ext + 8, frac << 49);
+#elif LDBL_MANT_DIG == 53
+    uint64_t bits, frac;
+    memcpy(&bits, native, 8);
+    frac = bits & 0xfffffffffffffULL;
+    int e = (int)(bits >> 52 & 0x7ff), qe;
+    if (e == 0x7ff) qe = 0x7fff;
+    else if (e == 0 && frac == 0) qe = 0;
+    else {
+        if (e == 0) { /* a subnormal double is a normal binary128 */
+            e = 1;
+            while (!(frac >> 52)) { frac <<= 1; e--; }
+            frac &= 0xfffffffffffffULL;
+        }
+        qe = e - 1023 + 16383;
+    }
+    put_be64(ext, (bits >> 63) << 63 | (uint64_t)qe << 48 | frac >> 4);
+    put_be64(ext + 8, frac << 60);
+#else
+    (void)ext; (void)native;
+#endif
+}
+
+static void long_double_from_external(unsigned char *native, const unsigned char *ext) {
+#if LDBL_MANT_DIG == 113
+    swap_to_big_endian(native, ext, 16);
+#elif LDBL_MANT_DIG == 64
+    uint64_t hi = get_be64(ext), lo = get_be64(ext + 8);
+    uint16_t sign_exp = (uint16_t)(hi >> 48);
+    uint64_t sig = (hi & 0xffffffffffffULL) << 15 | lo >> 49;
+    if (sign_exp & 0x7fff) sig |= 1ULL << 63;
+    memset(native, 0, sizeof(long double));
+    memcpy(native, &sig, 8);
+    memcpy(native + 8, &sign_exp, 2);
+#elif LDBL_MANT_DIG == 53
+    uint64_t hi = get_be64(ext), lo = get_be64(ext + 8);
+    uint64_t frac = (hi & 0xffffffffffffULL) << 4 | lo >> 60, bits;
+    int qe = (int)(hi >> 48 & 0x7fff), e = qe - 16383 + 1023;
+    if (qe == 0x7fff) bits = 0x7ffULL << 52 | (frac ? frac : (lo != 0)); /* infinity or NaN */
+    else if (qe == 0 || e < -51) bits = 0;                                  /* too small */
+    else if (e >= 0x7ff) bits = 0x7ffULL << 52;                            /* too large */
+    else if (e <= 0) bits = (frac | 1ULL << 52) >> (1 - e);                /* subnormal */
+    else bits = (uint64_t)e << 52 | frac;
+    bits |= (hi >> 63) << 63;
+    memcpy(native, &bits, 8);
+#else
+    (void)native; (void)ext;
+#endif
+}
+
+/* Convert one part of a basic element of kind ext between native (nsize bytes) and
+ * external (esize bytes). */
+static void convert_external(int to_external, enum ext_kind ext, unsigned char *native, size_t nsize, unsigned char *external, size_t esize) {
+    unsigned char be[16];
+    switch (ext) {
+    case EXT_BYTES:
+        if (to_external) memcpy(external, native, esize); else memcpy(native, external, nsize);
+        break;
+    case EXT_FLOAT:
+        if (to_external) swap_to_big_endian(external, native, esize); else swap_to_big_endian(native, external, nsize);
+        break;
+    case EXT_LONG_DOUBLE:
+        if (to_external) long_double_to_external(external, native); else long_double_from_external(native, external);
+        break;
+    case EXT_SIGNED:
+    case EXT_UNSIGNED: {
+        int negative;
+        if (to_external) {
+            swap_to_big_endian(be, native, nsize);
+            negative = ext == EXT_SIGNED && (be[0] & 0x80);
+            if (esize <= nsize) memcpy(external, be + (nsize - esize), esize);
+            else { memset(external, negative ? 0xff : 0, esize - nsize); memcpy(external + (esize - nsize), be, nsize); }
+        } else {
+            negative = ext == EXT_SIGNED && (external[0] & 0x80);
+            if (nsize <= esize) memcpy(be, external + (esize - nsize), nsize);
+            else { memset(be, negative ? 0xff : 0, nsize - esize); memcpy(be + (nsize - esize), external, esize); }
+            swap_to_big_endian(native, be, nsize);
+        }
+        break;
+    }
+    }
+}
+
+static int external_run(struct walk *w, char *addr, MPI_Count bytes, struct dtype *b) {
+    if (b->ext == EXT_LONG_DOUBLE && !LONG_DOUBLE_EXTERNAL) { w->err = MPI_ERR_TYPE; return 1; }
+    size_t nsize = (size_t)(b->size / b->parts), esize = (size_t)(b->ext_size / b->parts);
+    MPI_Count n = bytes / b->size * b->parts;
+    for (MPI_Count k = 0; k < n; k++) {
+        convert_external(w->to_packed, b->ext, (unsigned char *)addr + k * nsize, nsize,
+                         (unsigned char *)w->packed + w->pos, esize);
+        w->pos += (MPI_Count)esize;
+    }
+    return 0;
 }
 
 int mpi_fortran_in_place_ = 0; int mpipriv1_ = 0; int mpifcmb1_ = 0; int mpi_fortran_bottom_ = 0;
@@ -690,8 +1259,8 @@ static int is_in_place(const void *buf) { return (buf == MPI_IN_PLACE || buf == 
  * buffer, and mpi4py's pickle-based scatter does exactly that. */
 #define CHECK_ROOT(root) do { if ((root) != 0) return MPI_ERR_ROOT; } while (0)
 
-#define ACTUAL_BUF_PTR(buf, dtype) ((buf == MPI_BOTTOM) ? (void*)(intptr_t)get_type_lb(dtype) : (void*)((char*)(buf) + get_type_lb(dtype)))
-#define ACTUAL_CONST_BUF_PTR(buf, dtype) ((buf == MPI_BOTTOM) ? (const void*)(intptr_t)get_type_lb(dtype) : (const void*)((const char*)(buf) + get_type_lb(dtype)))
+/* The address bytes past buf, computed as an integer because buf may be MPI_BOTTOM. */
+#define BUF_AT(buf, bytes) ((void *)((intptr_t)(buf) + (MPI_Aint)(bytes)))
 
 #define DUMMY_REQUEST_ID 999999
 /* The request of a persistent operation that the stub does not run yet. It stays valid
@@ -723,6 +1292,8 @@ typedef struct {
     MPI_Request p2p_req;
     int synchronous; /* a persistent synchronous send */
     struct nbr_side nbr_send, nbr_recv; /* coll_type 7: a neighbourhood collective */
+    struct dtype *held[2]; /* the datatypes the request keeps until MPI_Request_free */
+    struct dtype **held_list; int nheld; /* the per-neighbour datatypes of an alltoallw */
 } PersistReq;
 static PersistReq persist_queue[MAX_PERSIST_REQ];
 
@@ -736,7 +1307,15 @@ static int create_persist_req(void) {
     if (rid_var > 0 && req_ptr) *req_ptr = (MPI_Request)(intptr_t)(rid_var + PERSIST_ID_OFFSET); \
     else if (req_ptr) *req_ptr = MPI_REQUEST_NULL; \
     PersistReq *r = (rid_var > 0) ? &persist_queue[rid_var] : NULL; \
-    if (r) r->active = 1;
+    if (r) { r->active = 1; r->held[0] = r->held[1] = NULL; r->held_list = NULL; r->nheld = 0; }
+
+/* A persistent request keeps a reference to the datatypes it uses, so that the user may
+ * free them before the request (MPI-5.0 Section 5.1.9). MPI_Request_free releases them. */
+static void persist_hold(PersistReq *r, MPI_Datatype a, MPI_Datatype b) {
+    r->held[0] = type_get(a);
+    r->held[1] = type_get(b);
+    for (int k = 0; k < 2; k++) if (r->held[k]) type_ref(r->held[k]);
+}
 
 static void set_status_count(MPI_Status *status, MPI_Count count_in_bytes) {
     if (status && status != MPI_STATUS_IGNORE) {
@@ -767,14 +1346,6 @@ static MPI_Count get_status_count_impl(const MPI_Status *status) {
     return count_in_bytes;
 }
 
-static MPI_Count get_elements_impl(const MPI_Status *status, MPI_Datatype datatype) {
-    MPI_Count bytes_received = get_status_count_impl(status);
-    int id = (int)(intptr_t)datatype;
-    if (id >= HANDLE_OFFSET) return bytes_received;
-    MPI_Count type_sz = get_type_size(datatype);
-    return type_sz > 0 ? (bytes_received / type_sz) : 0;
-}
-
 /* --- Point-to-point messages --- */
 /* A send copies its data into a message at once, so the send buffer can be reused as soon
  * as the call returns. The message goes to the first posted receive that matches it, or
@@ -786,8 +1357,8 @@ static MPI_Count get_elements_impl(const MPI_Status *status, MPI_Datatype dataty
  * completed only by a later call of the program, never by waiting, so a wait on it fails
  * where a real MPI would block forever.
  *
- * The data are copied as count * size bytes from the start of the buffer, which is right
- * for contiguous datatypes only. */
+ * A message holds the data packed: the send packs them by the type map of its datatype,
+ * and the receive unpacks them by the type map of its own. */
 struct p2p_msg {
     MPI_Comm comm;
     int tag;
@@ -805,8 +1376,10 @@ struct p2p_req {
     /* The result, once complete. */
     int source, tag, error;
     MPI_Count bytes;
-    /* A receive. */
+    /* A receive, which holds a reference to its datatype until it is complete. */
     void *buf;
+    MPI_Count count;
+    struct dtype *type;
     MPI_Count capacity;
     MPI_Comm comm;
     int want_tag;
@@ -855,6 +1428,8 @@ static struct p2p_req *p2p_lookup(MPI_Request request, int *index) {
 
 static void p2p_release(int i) {
     if (p2p_reqs[i].msg) p2p_reqs[i].msg->send_req = -1;
+    type_release(p2p_reqs[i].type);
+    p2p_reqs[i].type = NULL;
     p2p_reqs[i].kind = P2P_UNUSED;
 }
 
@@ -863,7 +1438,9 @@ static void p2p_release(int i) {
 static void p2p_deliver(struct p2p_msg *m, int r) {
     struct p2p_req *recv = &p2p_reqs[r];
     MPI_Count n = m->bytes < recv->capacity ? m->bytes : recv->capacity;
-    if (n > 0 && recv->buf) memcpy(recv->buf, m->data, (size_t)n);
+    type_unpack(m->data, n, recv->buf, recv->count, recv->type);
+    type_release(recv->type);
+    recv->type = NULL;
     recv->bytes = n;
     recv->source = 0;
     recv->tag = m->tag;
@@ -917,16 +1494,18 @@ static MPI_Request p2p_handle(int i) { return (MPI_Request)(intptr_t)(P2P_REQ_OF
 static int p2p_send(const void *buf, MPI_Count count, MPI_Datatype type, int dest, int tag, MPI_Comm comm, int synchronous, MPI_Request *request) {
     int err = p2p_check(comm, count, dest, tag, 0);
     if (err != MPI_SUCCESS) return err;
+    struct dtype *t = type_get(type);
+    if (!t) return MPI_ERR_TYPE;
     int s = p2p_req_alloc(P2P_SEND);
     if (s < 0) return MPI_ERR_NO_MEM;
     p2p_reqs[s].tag = tag;
     *request = p2p_handle(s);
     if (dest == MPI_PROC_NULL) { p2p_reqs[s].complete = 1; return MPI_SUCCESS; }
     struct p2p_msg *m = (struct p2p_msg *)calloc(1, sizeof(*m));
-    MPI_Count bytes = count * get_type_size(type);
+    MPI_Count bytes = count * t->size;
     char *data = (char *)malloc(bytes > 0 ? (size_t)bytes : 1);
     if (!m || !data) { free(m); free(data); p2p_release(s); *request = MPI_REQUEST_NULL; return MPI_ERR_NO_MEM; }
-    if (bytes > 0) safe_memcpy(data, ACTUAL_CONST_BUF_PTR(buf, type), (size_t)bytes);
+    type_pack(buf, count, t, data, bytes);
     m->comm = comm; m->tag = tag; m->data = data; m->bytes = bytes; m->send_req = s;
     p2p_reqs[s].msg = m;
     p2p_reqs[s].complete = !synchronous;
@@ -943,13 +1522,16 @@ static int p2p_send(const void *buf, MPI_Count count, MPI_Datatype type, int des
     return MPI_SUCCESS;
 }
 
-/* Create a receive request into buf. It is not posted yet. */
+/* Create a receive request into buf. It is not posted yet. The datatype must be valid. */
 static int p2p_recv_alloc(void *buf, MPI_Count count, MPI_Datatype type, int tag, MPI_Comm comm, MPI_Request *request) {
     int r = p2p_req_alloc(P2P_RECV);
     if (r < 0) return -1;
     struct p2p_req *recv = &p2p_reqs[r];
-    recv->buf = count > 0 ? ACTUAL_BUF_PTR(buf, type) : NULL;
-    recv->capacity = count * get_type_size(type);
+    recv->buf = buf;
+    recv->count = count;
+    recv->type = type_get(type);
+    type_ref(recv->type);
+    recv->capacity = count * recv->type->size;
     recv->comm = comm;
     recv->want_tag = tag;
     *request = p2p_handle(r);
@@ -968,6 +1550,7 @@ static void p2p_complete_proc_null(int r) {
 static int p2p_recv(void *buf, MPI_Count count, MPI_Datatype type, int source, int tag, MPI_Comm comm, MPI_Request *request) {
     int err = p2p_check(comm, count, source, tag, 1);
     if (err != MPI_SUCCESS) return err;
+    if (!type_get(type)) return MPI_ERR_TYPE;
     int r = p2p_recv_alloc(buf, count, type, tag, comm, request);
     if (r < 0) return MPI_ERR_NO_MEM;
     if (source == MPI_PROC_NULL) { p2p_complete_proc_null(r); return MPI_SUCCESS; }
@@ -993,6 +1576,8 @@ static void p2p_cancel(int i) {
             num_posted--;
             break;
         }
+        type_release(r->type);
+        r->type = NULL;
     } else if (r->kind == P2P_SEND && r->msg) {
         struct p2p_msg *prev = NULL, *m = unexpected_head;
         while (m && m != r->msg) { prev = m; m = m->next; }
@@ -1124,37 +1709,37 @@ int MPI_Alloc_mem(MPI_Aint size, MPI_Info info, void *baseptr) { if(baseptr)*(vo
 
 int MPI_Allgather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Gather(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, comm); }
 int MPI_Allgather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return MPI_Gather_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, 0, comm); }
-int MPI_Allgather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 3; r->sendbuf = sendbuf; r->sendcount = sendcount; r->sendtype = sendtype; r->recvbuf = recvbuf; r->recvcount = recvcount; r->recvtype = recvtype; r->comm = comm; } return MPI_SUCCESS; }
+int MPI_Allgather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 3; r->sendbuf = sendbuf; r->sendcount = sendcount; r->sendtype = sendtype; r->recvbuf = recvbuf; r->recvcount = recvcount; r->recvtype = recvtype; r->comm = comm; persist_hold(r, sendtype, recvtype); } return MPI_SUCCESS; }
 int MPI_Allgather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Allgatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm) {
-    const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype);
-    if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { int rcount = recvcounts ? recvcounts[0] : 0; int rdisp = displs ? displs[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), act_sbuf, sendcount*get_type_size(sendtype)); } return MPI_SUCCESS;
+    if (is_in_place(sendbuf)) return MPI_SUCCESS;
+    return typed_copy(sendbuf, sendcount, sendtype, BUF_AT(recvbuf, (displs ? displs[0] : 0) * get_type_extent(recvtype)), recvcounts ? recvcounts[0] : 0, recvtype);
 }
 int MPI_Allgatherv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm) {
-    const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype);
-    if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { MPI_Count rcount = recvcounts ? recvcounts[0] : 0; MPI_Aint rdisp = displs ? displs[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), act_sbuf, sendcount*get_type_size(sendtype)); } return MPI_SUCCESS;
+    if (is_in_place(sendbuf)) return MPI_SUCCESS;
+    return typed_copy(sendbuf, sendcount, sendtype, BUF_AT(recvbuf, (displs ? displs[0] : 0) * get_type_extent(recvtype)), recvcounts ? recvcounts[0] : 0, recvtype);
 }
-int MPI_Allgatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 4; r->sendbuf = sendbuf; r->sendcount = sendcount; r->sendtype = sendtype; r->recvbuf = recvbuf; r->recvcounts_i = recvcounts; r->rdispls_i = displs; r->recvtype = recvtype; r->comm = comm; } return MPI_SUCCESS; }
+int MPI_Allgatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 4; r->sendbuf = sendbuf; r->sendcount = sendcount; r->sendtype = sendtype; r->recvbuf = recvbuf; r->recvcounts_i = recvcounts; r->rdispls_i = displs; r->recvtype = recvtype; r->comm = comm; persist_hold(r, sendtype, recvtype); } return MPI_SUCCESS; }
 int MPI_Allgatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Allreduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_Reduce(sendbuf, recvbuf, count, datatype, op, 0, comm); }
 int MPI_Allreduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_Reduce_c(sendbuf, recvbuf, count, datatype, op, 0, comm); }
-int MPI_Allreduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; } return MPI_SUCCESS; }
+int MPI_Allreduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; persist_hold(r, datatype, MPI_DATATYPE_NULL); } return MPI_SUCCESS; }
 int MPI_Allreduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
-int MPI_Alltoall(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Alltoall_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
+int MPI_Alltoall(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype); }
+int MPI_Alltoall_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype); }
 int MPI_Alltoall_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Alltoall_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
-int MPI_Alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { int rcount = recvcounts ? recvcounts[0] : 0; int rdisp = rdispls ? rdispls[0] : 0; int sdisp = sdispls ? sdispls[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), (const char*)act_sbuf + sdisp*get_type_extent(sendtype), rcount*get_type_size(recvtype)); } return MPI_SUCCESS; }
-int MPI_Alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { MPI_Count rcount = recvcounts ? recvcounts[0] : 0; MPI_Aint rdisp = rdispls ? rdispls[0] : 0; MPI_Aint sdisp = sdispls ? sdispls[0] : 0; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp*get_type_extent(recvtype), (const char*)act_sbuf + sdisp*get_type_extent(sendtype), rcount*get_type_size(recvtype)); } return MPI_SUCCESS; }
+int MPI_Alltoallv(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { if (is_in_place(sendbuf)) return MPI_SUCCESS; return typed_copy(BUF_AT(sendbuf, (sdispls ? sdispls[0] : 0) * get_type_extent(sendtype)), sendcounts ? sendcounts[0] : 0, sendtype, BUF_AT(recvbuf, (rdispls ? rdispls[0] : 0) * get_type_extent(recvtype)), recvcounts ? recvcounts[0] : 0, recvtype); }
+int MPI_Alltoallv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm) { if (is_in_place(sendbuf)) return MPI_SUCCESS; return typed_copy(BUF_AT(sendbuf, (sdispls ? sdispls[0] : 0) * get_type_extent(sendtype)), sendcounts ? sendcounts[0] : 0, sendtype, BUF_AT(recvbuf, (rdispls ? rdispls[0] : 0) * get_type_extent(recvtype)), recvcounts ? recvcounts[0] : 0, recvtype); }
 int MPI_Alltoallv_init(const void *sendbuf, const int sendcounts[], const int sdispls[], MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Alltoallv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], MPI_Datatype recvtype, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
-int MPI_Alltoallw(const void *sendbuf, const int sendcounts[], const int sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const int rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtypes ? sendtypes[0] : MPI_BYTE); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtypes ? recvtypes[0] : MPI_BYTE); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { int rcount = recvcounts ? recvcounts[0] : 0; int rdisp = rdispls ? rdispls[0] : 0; int sdisp = sdispls ? sdispls[0] : 0; size_t rtype_sz = recvtypes ? get_type_size(recvtypes[0]) : 1; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp, (const char*)act_sbuf + sdisp, rcount*rtype_sz); } return MPI_SUCCESS; }
-int MPI_Alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtypes ? sendtypes[0] : MPI_BYTE); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtypes ? recvtypes[0] : MPI_BYTE); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) { MPI_Count rcount = recvcounts ? recvcounts[0] : 0; MPI_Aint rdisp = rdispls ? rdispls[0] : 0; MPI_Aint sdisp = sdispls ? sdispls[0] : 0; size_t rtype_sz = recvtypes ? get_type_size(recvtypes[0]) : 1; if (rcount > 0) safe_memcpy((char*)act_rbuf + rdisp, (const char*)act_sbuf + sdisp, rcount*rtype_sz); } return MPI_SUCCESS; }
+int MPI_Alltoallw(const void *sendbuf, const int sendcounts[], const int sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const int rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { if (is_in_place(sendbuf)) return MPI_SUCCESS; return typed_copy(BUF_AT(sendbuf, sdispls ? sdispls[0] : 0), sendcounts ? sendcounts[0] : 0, sendtypes ? sendtypes[0] : MPI_BYTE, BUF_AT(recvbuf, rdispls ? rdispls[0] : 0), recvcounts ? recvcounts[0] : 0, recvtypes ? recvtypes[0] : MPI_BYTE); }
+int MPI_Alltoallw_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm) { if (is_in_place(sendbuf)) return MPI_SUCCESS; return typed_copy(BUF_AT(sendbuf, sdispls ? sdispls[0] : 0), sendcounts ? sendcounts[0] : 0, sendtypes ? sendtypes[0] : MPI_BYTE, BUF_AT(recvbuf, rdispls ? rdispls[0] : 0), recvcounts ? recvcounts[0] : 0, recvtypes ? recvtypes[0] : MPI_BYTE); }
 int MPI_Alltoallw_init(const void *sendbuf, const int sendcounts[], const int sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const int recvcounts[], const int rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Alltoallw_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint sdispls[], const MPI_Datatype sendtypes[], void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint rdispls[], const MPI_Datatype recvtypes[], MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
@@ -1166,7 +1751,7 @@ int MPI_Barrier(MPI_Comm comm) { return MPI_SUCCESS; }
 int MPI_Barrier_init(MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Bcast(void *buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_SUCCESS; }
 int MPI_Bcast_c(void *buffer, MPI_Count count, MPI_Datatype datatype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_SUCCESS; }
-int MPI_Bcast_init(void *buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 6; r->recvbuf = buffer; r->recvcount = count; r->recvtype = datatype; r->root = root; r->comm = comm; } return MPI_SUCCESS; }
+int MPI_Bcast_init(void *buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 6; r->recvbuf = buffer; r->recvcount = count; r->recvtype = datatype; r->root = root; r->comm = comm; persist_hold(r, datatype, MPI_DATATYPE_NULL); } return MPI_SUCCESS; }
 int MPI_Bcast_init_c(void *buffer, MPI_Count count, MPI_Datatype datatype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request) *request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
 int MPI_Bsend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf, count, datatype, dest, tag, comm); }
@@ -1647,10 +2232,29 @@ int MPI_File_open(MPI_Comm comm, const char *filename, int amode, MPI_Info info,
 }
 int MPI_File_preallocate(MPI_File fh, MPI_Offset size) { return MPI_File_set_size(fh, size); }
 
+/* Read or write count copies of datatype at buf, at offset in fd, or at the file pointer
+ * if offset is negative. The file holds the data in type-map order, without the gaps. */
+static int file_transfer(int fd, int writing, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (count < 0) return MPI_ERR_COUNT;
+    MPI_Count bytes = count * t->size;
+    if (bytes == 0) { set_status_count(status, 0); return MPI_SUCCESS; }
+    int direct = type_is_run(t, count);
+    char *data = direct ? (char *)BUF_AT(buf, t->true_lb) : (char *)malloc((size_t)bytes);
+    if (!data) return MPI_ERR_NO_MEM;
+    if (writing && !direct) type_pack(buf, count, t, data, bytes);
+    ssize_t n;
+    if (writing) n = offset < 0 ? write(fd, data, (size_t)bytes) : pwrite(fd, data, (size_t)bytes, (off_t)offset);
+    else n = offset < 0 ? read(fd, data, (size_t)bytes) : pread(fd, data, (size_t)bytes, (off_t)offset);
+    if (n > 0 && !writing && !direct) type_unpack(data, n, buf, count, t);
+    if (!direct) free(data);
+    if (n < 0) return MPI_ERR_IO;
+    set_status_count(status, n);
+    return MPI_SUCCESS;
+}
 int MPI_File_read_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    size_t size = get_type_size(datatype); if(count==0||size==0){ if(status)set_status_count(status,0); return MPI_SUCCESS; }
-    int fd = (int)(intptr_t)fh-FILE_HANDLE_OFFSET; ssize_t bytes = read(fd, ACTUAL_BUF_PTR(buf, datatype), (size_t)(count*size));
-    if(bytes<0)return MPI_ERR_IO; if(status)set_status_count(status,bytes); return MPI_SUCCESS;
+    return file_transfer((int)(intptr_t)fh - FILE_HANDLE_OFFSET, 0, -1, buf, count, datatype, status);
 }
 int MPI_File_read(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
 int MPI_File_read_all(MPI_File fh, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
@@ -1659,12 +2263,9 @@ int MPI_File_read_all_begin_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datat
 int MPI_File_read_all_c(MPI_File fh, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_c(fh, buf, count, datatype, status); }
 int MPI_File_read_all_end(MPI_File fh, void *buf, MPI_Status *status) { return MPI_SUCCESS; }
 int MPI_File_read_at_c(MPI_File fh, MPI_Offset offset, void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    size_t size = get_type_size(datatype); if(count==0||size==0){ if(status)set_status_count(status,0); return MPI_SUCCESS; }
     int fd = (int)(intptr_t)fh-FILE_HANDLE_OFFSET; size_t etype_sz = (fd>=0&&fd<MAX_FD)?file_etypes[fd]:1;
     MPI_Offset act_offset = ((fd>=0&&fd<MAX_FD)?file_views[fd]:0)+((fd>=0&&fd<MAX_FD)?file_view_true_lbs[fd]:0)+(offset*etype_sz);
-    void *act_buf = (buf==MPI_BOTTOM)?(void*)(intptr_t)get_type_true_lb(datatype):(void*)((char*)(buf)+get_type_true_lb(datatype));
-    ssize_t bytes = pread(fd, act_buf, (size_t)(count*size), act_offset);
-    if(bytes<0)return MPI_ERR_IO; if(status)set_status_count(status,bytes); return MPI_SUCCESS;
+    return file_transfer(fd, 0, act_offset, buf, count, datatype, status);
 }
 int MPI_File_read_at(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_at_c(fh, offset, buf, count, datatype, status); }
 int MPI_File_read_at_all(MPI_File fh, MPI_Offset offset, void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_read_at_c(fh, offset, buf, count, datatype, status); }
@@ -1689,9 +2290,7 @@ int MPI_File_set_view(MPI_File fh, MPI_Offset disp, MPI_Datatype etype, MPI_Data
 int MPI_File_sync(MPI_File fh) { int fd=(int)(intptr_t)fh-FILE_HANDLE_OFFSET; fsync(fd); return MPI_SUCCESS; }
 
 int MPI_File_write_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    size_t size = get_type_size(datatype); if(count==0||size==0){ if(status)set_status_count(status,0); return MPI_SUCCESS; }
-    int fd = (int)(intptr_t)fh-FILE_HANDLE_OFFSET; ssize_t bytes = write(fd, ACTUAL_CONST_BUF_PTR(buf, datatype), (size_t)(count*size));
-    if(bytes<0)return MPI_ERR_IO; if(status)set_status_count(status,bytes); return MPI_SUCCESS;
+    return file_transfer((int)(intptr_t)fh - FILE_HANDLE_OFFSET, 1, -1, (void *)(uintptr_t)buf, count, datatype, status);
 }
 int MPI_File_write(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
 int MPI_File_write_all(MPI_File fh, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
@@ -1700,12 +2299,9 @@ int MPI_File_write_all_begin_c(MPI_File fh, const void *buf, MPI_Count count, MP
 int MPI_File_write_all_c(MPI_File fh, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_c(fh, buf, count, datatype, status); }
 int MPI_File_write_all_end(MPI_File fh, const void *buf, MPI_Status *status) { return MPI_SUCCESS; }
 int MPI_File_write_at_c(MPI_File fh, MPI_Offset offset, const void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Status *status) {
-    size_t size = get_type_size(datatype); if(count==0||size==0){ if(status)set_status_count(status,0); return MPI_SUCCESS; }
     int fd = (int)(intptr_t)fh-FILE_HANDLE_OFFSET; size_t etype_sz = (fd>=0&&fd<MAX_FD)?file_etypes[fd]:1;
     MPI_Offset act_offset = ((fd>=0&&fd<MAX_FD)?file_views[fd]:0)+((fd>=0&&fd<MAX_FD)?file_view_true_lbs[fd]:0)+(offset*etype_sz);
-    const void *act_buf = (buf==MPI_BOTTOM)?(const void*)(intptr_t)get_type_true_lb(datatype):(const void*)((const char*)(buf)+get_type_true_lb(datatype));
-    ssize_t bytes = pwrite(fd, act_buf, (size_t)(count*size), act_offset);
-    if(bytes<0)return MPI_ERR_IO; if(status)set_status_count(status,bytes); return MPI_SUCCESS;
+    return file_transfer(fd, 1, act_offset, (void *)(uintptr_t)buf, count, datatype, status);
 }
 int MPI_File_write_at(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_at_c(fh, offset, buf, count, datatype, status); }
 int MPI_File_write_at_all(MPI_File fh, MPI_Offset offset, const void *buf, int count, MPI_Datatype datatype, MPI_Status *status) { return MPI_File_write_at_c(fh, offset, buf, count, datatype, status); }
@@ -1732,7 +2328,7 @@ int MPI_Finalize(void) {
 int MPI_Finalized(int *flag) { if(flag)*flag=mpi_is_finalized; return MPI_SUCCESS; }
 int MPI_Free_mem(void *base) { free(base); return MPI_SUCCESS; }
 
-int MPI_Gather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void *act_sbuf = ACTUAL_CONST_BUF_PTR(sendbuf, sendtype); void *act_rbuf = ACTUAL_BUF_PTR(recvbuf, recvtype); if(sendbuf!=MPI_IN_PLACE && act_sbuf!=act_rbuf) safe_memcpy(act_rbuf, act_sbuf, sendcount*get_type_size(sendtype)); return MPI_SUCCESS; }
+int MPI_Gather_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype); }
 int MPI_Gather(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return MPI_Gather_c(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, root, comm); }
 int MPI_Gather_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Gather_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
@@ -1755,6 +2351,7 @@ int MPI_Get_count(const MPI_Status *status, MPI_Datatype datatype, int *count) {
     return err;
 }
 int MPI_Get_count_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) {
+    if (!type_get(datatype)) return MPI_ERR_TYPE;
     if (!status || status == MPI_STATUS_IGNORE || !count) return MPI_ERR_ARG;
     MPI_Count bytes = get_status_count_impl(status);
     MPI_Count size = get_type_size(datatype);
@@ -1763,9 +2360,25 @@ int MPI_Get_count_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *
     else *count = bytes % size == 0 ? bytes / size : MPI_UNDEFINED;
     return MPI_SUCCESS;
 }
-int MPI_Get_elements(const MPI_Status *status, MPI_Datatype datatype, int *count) { if(count&&status&&status!=MPI_STATUS_IGNORE)*count=(int)get_elements_impl(status,datatype); return MPI_SUCCESS; }
-int MPI_Get_elements_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { if(count&&status&&status!=MPI_STATUS_IGNORE)*count=get_elements_impl(status,datatype); return MPI_SUCCESS; }
-int MPI_Get_elements_x(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { if(count&&status&&status!=MPI_STATUS_IGNORE)*count=get_elements_impl(status,datatype); return MPI_SUCCESS; }
+/* The number of basic elements received, or MPI_UNDEFINED if the data end inside one
+ * (MPI-5.0 Section 5.1.11). */
+static int get_elements(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (!status || status == MPI_STATUS_IGNORE || !count) return MPI_ERR_ARG;
+    MPI_Count n = elements_in(t, get_status_count_impl(status));
+    *count = n < 0 ? MPI_UNDEFINED : n;
+    return MPI_SUCCESS;
+}
+int MPI_Get_elements(const MPI_Status *status, MPI_Datatype datatype, int *count) {
+    MPI_Count n = 0;
+    int err = get_elements(status, datatype, &n);
+    if (err == MPI_SUCCESS && !count) err = MPI_ERR_ARG;
+    if (err == MPI_SUCCESS) *count = n > INT_MAX ? MPI_UNDEFINED : (int)n;
+    return err;
+}
+int MPI_Get_elements_c(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { return get_elements(status, datatype, count); }
+int MPI_Get_elements_x(const MPI_Status *status, MPI_Datatype datatype, MPI_Count *count) { return get_elements(status, datatype, count); }
 
 int MPI_Get_hw_resource_info(MPI_Info *hw_info) { if(hw_info)*hw_info=MPI_INFO_NULL; return MPI_SUCCESS; }
 int MPI_Get_library_version(char *version, int *resultlen) { const char *ver="MPI Stub 1.0"; if(version)strncpy(version,ver,MPI_MAX_LIBRARY_VERSION_STRING); if(resultlen)*resultlen=strlen(ver); return MPI_SUCCESS; }
@@ -1894,6 +2507,7 @@ int MPI_Imrecv(void *buf, int count, MPI_Datatype datatype, MPI_Message *message
 int MPI_Imrecv_c(void *buf, MPI_Count count, MPI_Datatype datatype, MPI_Message *message, MPI_Request *request) {
     if (!message || !request) return MPI_ERR_ARG;
     if (count < 0) return MPI_ERR_COUNT;
+    if (!type_get(datatype)) return MPI_ERR_TYPE;
     int i = (int)(intptr_t)*message - MESSAGE_OFFSET;
     int no_proc = *message == MPI_MESSAGE_NO_PROC;
     if (!no_proc && (i < 0 || i >= num_matched || !matched_msgs[i])) return MPI_ERR_REQUEST;
@@ -2156,7 +2770,7 @@ static MPI_Aint nbr_offset(const struct nbr_side *s, int i) {
  * that neighbor_source_block() matches with it. A communicator without a topology gives
  * MPI_ERR_TOPOLOGY, and MPI_IN_PLACE, which neighbourhood collectives do not allow, gives
  * MPI_ERR_BUFFER. A send buffer that overlaps the receive buffer is erroneous too, but
- * safe_memcpy copies with memmove, so the stub does not need to reject it. */
+ * typed_copy allows overlap, so the stub does not need to reject it. */
 static int neighbor_exchange(MPI_Comm comm, const struct nbr_side *send, const struct nbr_side *recv) {
     const struct comm_topo *t = comm_topology(comm);
     if (!t) return MPI_ERR_TOPOLOGY;
@@ -2166,14 +2780,9 @@ static int neighbor_exchange(MPI_Comm comm, const struct nbr_side *send, const s
     for (int i = 0; i < nin; i++) {
         int j = neighbor_source_block(t, i, nout);
         if (j < 0) continue;
-        MPI_Datatype stype = nbr_type(send, j), rtype = nbr_type(recv, i);
-        size_t sbytes = (size_t)nbr_count(send, j) * (size_t)get_type_size(stype);
-        size_t rbytes = (size_t)nbr_count(recv, i) * (size_t)get_type_size(rtype);
-        /* Integer arithmetic: with MPI_BOTTOM (a null pointer) the offsets are absolute
-         * addresses, and adding them to a null pointer is undefined behaviour. */
-        const void *src = (const void *)((intptr_t)send->buf + get_type_lb(stype) + nbr_offset(send, j));
-        void *dst = (void *)((intptr_t)recv->buf + get_type_lb(rtype) + nbr_offset(recv, i));
-        safe_memcpy(dst, src, sbytes < rbytes ? sbytes : rbytes);
+        int err = typed_copy(BUF_AT(send->buf, nbr_offset(send, j)), nbr_count(send, j), nbr_type(send, j),
+                             BUF_AT(recv->buf, nbr_offset(recv, i)), nbr_count(recv, i), nbr_type(recv, i));
+        if (err != MPI_SUCCESS) return err;
     }
     return MPI_SUCCESS;
 }
@@ -2189,6 +2798,22 @@ static int neighbor_persist(MPI_Comm comm, const struct nbr_side *send, const st
     r->comm = comm;
     r->nbr_send = *send;
     r->nbr_recv = *recv;
+    persist_hold(r, send->types ? MPI_DATATYPE_NULL : send->type, recv->types ? MPI_DATATYPE_NULL : recv->type);
+    /* MPI_Neighbor_alltoallw_init: one datatype per neighbour, outdegree to send and
+     * indegree to receive. */
+    const struct comm_topo *t = comm_topology(comm);
+    int nin = 0, nout = 0;
+    if (t) neighbor_counts(t, &nin, &nout);
+    int n = (send->types ? nout : 0) + (recv->types ? nin : 0);
+    if (n > 0) {
+        r->held_list = (struct dtype **)malloc((size_t)n * sizeof(*r->held_list));
+        if (!r->held_list) { MPI_Request_free(request); return MPI_ERR_NO_MEM; }
+        for (int k = 0; k < n; k++) {
+            struct dtype *d = type_get(k < (send->types ? nout : 0) ? send->types[k] : recv->types[k - (send->types ? nout : 0)]);
+            if (d) type_ref(d);
+            r->held_list[r->nheld++] = d;
+        }
+    }
     return MPI_SUCCESS;
 }
 
@@ -2284,14 +2909,93 @@ int MPI_Op_create_c(MPI_User_function_c *user_fn, int commute, MPI_Op *op) { if(
 int MPI_Op_free(MPI_Op *op) { if(op)*op=MPI_OP_NULL; return MPI_SUCCESS; }
 int MPI_Open_port(MPI_Info info, char *port_name) { return MPI_SUCCESS; }
 
-int MPI_Pack(const void *inbuf, int incount, MPI_Datatype datatype, void *outbuf, int outsize, int *position, MPI_Comm comm) { if(position){ int sz=incount*get_type_size(datatype); const void* src=ACTUAL_CONST_BUF_PTR(inbuf,datatype); if(outbuf&&src) safe_memcpy((char*)outbuf+*position,src,sz); *position+=sz; } return MPI_SUCCESS; }
-int MPI_Pack_c(const void *inbuf, MPI_Count incount, MPI_Datatype datatype, void *outbuf, MPI_Count outsize, MPI_Count *position, MPI_Comm comm) { if(position){ MPI_Count sz=incount*get_type_size(datatype); const void* src=ACTUAL_CONST_BUF_PTR(inbuf,datatype); if(outbuf&&src) safe_memcpy((char*)outbuf+*position,src,sz); *position+=sz; } return MPI_SUCCESS; }
-int MPI_Pack_external(const char *datarep, const void *inbuf, int incount, MPI_Datatype datatype, void *outbuf, MPI_Aint outsize, MPI_Aint *position) { return MPI_SUCCESS; }
-int MPI_Pack_external_c(const char *datarep, const void *inbuf, MPI_Count incount, MPI_Datatype datatype, void *outbuf, MPI_Count outsize, MPI_Count *position) { return MPI_SUCCESS; }
-int MPI_Pack_external_size(const char *datarep, int incount, MPI_Datatype datatype, MPI_Aint *size) { if(size)*size=incount*get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Pack_external_size_c(const char *datarep, MPI_Count incount, MPI_Datatype datatype, MPI_Count *size) { if(size)*size=incount*get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Pack_size(int incount, MPI_Datatype datatype, MPI_Comm comm, int *size) { if(size)*size=incount*get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Pack_size_c(MPI_Count incount, MPI_Datatype datatype, MPI_Comm comm, MPI_Count *size) { if(size)*size=incount*get_type_size(datatype); return MPI_SUCCESS; }
+/* Pack or unpack count copies of datatype at buf, at *position of packed, which holds
+ * size bytes. With external set, the packed data are in "external32". */
+static int pack_impl(int to_packed, int external, void *buf, MPI_Count count, MPI_Datatype datatype, void *packed, MPI_Count size, MPI_Count *position) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (!position || *position < 0) return MPI_ERR_ARG;
+    MPI_Count bytes = count * (external ? t->ext_size : t->size);
+    if (bytes > size - *position) return MPI_ERR_TRUNCATE;
+    if (bytes == 0) return MPI_SUCCESS;
+    if (!packed) return MPI_ERR_BUFFER;
+    char *at = (char *)packed + *position;
+    if (external) {
+        struct walk w = { external_run, 1, to_packed, at, 0, bytes, MPI_SUCCESS };
+        walk_copies(&w, t, (intptr_t)buf, count);
+        if (w.err != MPI_SUCCESS) return w.err;
+    } else if (to_packed) {
+        type_pack(buf, count, t, at, bytes);
+    } else {
+        type_unpack(at, bytes, buf, count, t);
+    }
+    *position += bytes;
+    return MPI_SUCCESS;
+}
+/* MPI_Pack and MPI_Unpack, with int sizes. */
+static int pack_int(int to_packed, void *buf, int count, MPI_Datatype datatype, void *packed, int size, int *position, MPI_Comm comm) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    if (!position) return MPI_ERR_ARG;
+    MPI_Count pos = *position;
+    int err = pack_impl(to_packed, 0, buf, count, datatype, packed, size, &pos);
+    if (err == MPI_SUCCESS) *position = (int)pos;
+    return err;
+}
+static int pack_external_aint(int to_packed, const char *datarep, void *buf, MPI_Count count, MPI_Datatype datatype, void *packed, MPI_Aint size, MPI_Aint *position) {
+    if (!datarep || strcmp(datarep, "external32") != 0) return MPI_ERR_ARG;
+    if (!position) return MPI_ERR_ARG;
+    MPI_Count pos = *position;
+    int err = pack_impl(to_packed, 1, buf, count, datatype, packed, size, &pos);
+    if (err == MPI_SUCCESS) *position = (MPI_Aint)pos;
+    return err;
+}
+static int pack_size_impl(int external, MPI_Count incount, MPI_Datatype datatype, MPI_Count *size) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (incount < 0) return MPI_ERR_COUNT;
+    if (!size) return MPI_ERR_ARG;
+    *size = incount * (external ? t->ext_size : t->size);
+    return MPI_SUCCESS;
+}
+int MPI_Pack(const void *inbuf, int incount, MPI_Datatype datatype, void *outbuf, int outsize, int *position, MPI_Comm comm) {
+    return pack_int(1, (void *)(uintptr_t)inbuf, incount, datatype, outbuf, outsize, position, comm);
+}
+int MPI_Pack_c(const void *inbuf, MPI_Count incount, MPI_Datatype datatype, void *outbuf, MPI_Count outsize, MPI_Count *position, MPI_Comm comm) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    return pack_impl(1, 0, (void *)(uintptr_t)inbuf, incount, datatype, outbuf, outsize, position);
+}
+int MPI_Pack_external(const char *datarep, const void *inbuf, int incount, MPI_Datatype datatype, void *outbuf, MPI_Aint outsize, MPI_Aint *position) {
+    return pack_external_aint(1, datarep, (void *)(uintptr_t)inbuf, incount, datatype, outbuf, outsize, position);
+}
+int MPI_Pack_external_c(const char *datarep, const void *inbuf, MPI_Count incount, MPI_Datatype datatype, void *outbuf, MPI_Count outsize, MPI_Count *position) {
+    if (!datarep || strcmp(datarep, "external32") != 0) return MPI_ERR_ARG;
+    return pack_impl(1, 1, (void *)(uintptr_t)inbuf, incount, datatype, outbuf, outsize, position);
+}
+int MPI_Pack_external_size(const char *datarep, int incount, MPI_Datatype datatype, MPI_Aint *size) {
+    MPI_Count n = 0;
+    if (!datarep || strcmp(datarep, "external32") != 0 || !size) return MPI_ERR_ARG;
+    int err = pack_size_impl(1, incount, datatype, &n);
+    if (err == MPI_SUCCESS) *size = (MPI_Aint)n;
+    return err;
+}
+int MPI_Pack_external_size_c(const char *datarep, MPI_Count incount, MPI_Datatype datatype, MPI_Count *size) {
+    if (!datarep || strcmp(datarep, "external32") != 0) return MPI_ERR_ARG;
+    return pack_size_impl(1, incount, datatype, size);
+}
+int MPI_Pack_size(int incount, MPI_Datatype datatype, MPI_Comm comm, int *size) {
+    MPI_Count n = 0;
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    if (!size) return MPI_ERR_ARG;
+    int err = pack_size_impl(0, incount, datatype, &n);
+    if (err == MPI_SUCCESS && n > INT_MAX) err = MPI_ERR_VALUE_TOO_LARGE;
+    if (err == MPI_SUCCESS) *size = (int)n;
+    return err;
+}
+int MPI_Pack_size_c(MPI_Count incount, MPI_Datatype datatype, MPI_Comm comm, MPI_Count *size) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    return pack_size_impl(0, incount, datatype, size);
+}
 
 int MPI_Parrived(MPI_Request request, int partition, int *flag) { if(flag)*flag=1; return MPI_SUCCESS; }
 int MPI_Pcontrol(const int level, ...) { return MPI_SUCCESS; }
@@ -2327,23 +3031,25 @@ int MPI_Recv_init(void *buf, int count, MPI_Datatype datatype, int source, int t
 int MPI_Recv_init_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Request *request) {
     int err = p2p_check(comm, count, source, tag, 1);
     if (err != MPI_SUCCESS) return err;
+    if (!type_get(datatype)) return MPI_ERR_TYPE;
     P_REQ_ALLOC(id, request);
     if (!r) return MPI_ERR_NO_MEM;
     r->coll_type = 102; r->recvbuf = buf; r->recvcount = count; r->recvtype = datatype; r->root = source; r->tag = tag; r->comm = comm;
     r->p2p_req = MPI_REQUEST_NULL;
+    persist_hold(r, datatype, MPI_DATATYPE_NULL);
     return MPI_SUCCESS;
 }
 
-int MPI_Reduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); if(is_in_place(sendbuf)||sendbuf==recvbuf)return MPI_SUCCESS; const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Reduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); if(is_in_place(sendbuf)||sendbuf==recvbuf)return MPI_SUCCESS; const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Reduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; } return MPI_SUCCESS; }
+int MPI_Reduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, count, datatype, recvbuf, count, datatype); }
+int MPI_Reduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, count, datatype, recvbuf, count, datatype); }
+int MPI_Reduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; persist_hold(r, datatype, MPI_DATATYPE_NULL); } return MPI_SUCCESS; }
 int MPI_Reduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Reduce_local(const void *inbuf, void *inoutbuf, int count, MPI_Datatype datatype, MPI_Op op) { return MPI_SUCCESS; }
 int MPI_Reduce_local_c(const void *inbuf, void *inoutbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op) { return MPI_SUCCESS; }
-int MPI_Reduce_scatter(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcounts[0]*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Reduce_scatter_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcounts[0]*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Reduce_scatter_block_c(const void *sendbuf, void *recvbuf, MPI_Count recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(datatype)); return MPI_SUCCESS; }
+int MPI_Reduce_scatter(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { if (is_in_place(sendbuf) || !recvcounts) return MPI_SUCCESS; return typed_copy(sendbuf, recvcounts[0], datatype, recvbuf, recvcounts[0], datatype); }
+int MPI_Reduce_scatter_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { if (is_in_place(sendbuf) || !recvcounts) return MPI_SUCCESS; return typed_copy(sendbuf, recvcounts[0], datatype, recvbuf, recvcounts[0], datatype); }
+int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, recvcount, datatype, recvbuf, recvcount, datatype); }
+int MPI_Reduce_scatter_block_c(const void *sendbuf, void *recvbuf, MPI_Count recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, recvcount, datatype, recvbuf, recvcount, datatype); }
 int MPI_Reduce_scatter_block_init(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Reduce_scatter_block_init_c(const void *sendbuf, void *recvbuf, MPI_Count recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Reduce_scatter_init(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
@@ -2359,6 +3065,13 @@ int MPI_Request_free(MPI_Request *request) {
     PersistReq *pr = persist_of(*request);
     if (pr) {
         if ((pr->coll_type == 101 || pr->coll_type == 102) && pr->p2p_req != MPI_REQUEST_NULL) MPI_Request_free(&pr->p2p_req);
+        type_release(pr->held[0]);
+        type_release(pr->held[1]);
+        pr->held[0] = pr->held[1] = NULL;
+        for (int k = 0; k < pr->nheld; k++) type_release(pr->held_list[k]);
+        free(pr->held_list);
+        pr->held_list = NULL;
+        pr->nheld = 0;
         pr->active = 0;
     } else {
         int i;
@@ -2431,17 +3144,17 @@ int MPI_Rsend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int des
 int MPI_Rsend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,count,datatype,dest,tag,comm,request); }
 int MPI_Rsend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init_c(buf,count,datatype,dest,tag,comm,request); }
 
-int MPI_Scan(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Scan_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,datatype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,datatype); if(sendbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,count*get_type_size(datatype)); return MPI_SUCCESS; }
+int MPI_Scan(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, count, datatype, recvbuf, count, datatype); }
+int MPI_Scan_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, count, datatype, recvbuf, count, datatype); }
 int MPI_Scan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Scan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
-int MPI_Scatter(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Scatter_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,act_sbuf,recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
+int MPI_Scatter(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return is_in_place(recvbuf) ? MPI_SUCCESS : typed_copy(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype); }
+int MPI_Scatter_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); return is_in_place(recvbuf) ? MPI_SUCCESS : typed_copy(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype); }
 int MPI_Scatter_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Scatter_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
-int MPI_Scatterv(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,(char*)act_sbuf+displs[0]*get_type_extent(sendtype),recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
-int MPI_Scatterv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); const void* act_sbuf=ACTUAL_CONST_BUF_PTR(sendbuf,sendtype); void* act_rbuf=ACTUAL_BUF_PTR(recvbuf,recvtype); if(recvbuf!=MPI_IN_PLACE&&act_sbuf!=act_rbuf) safe_memcpy(act_rbuf,(char*)act_sbuf+displs[0]*get_type_extent(sendtype),recvcount*get_type_size(recvtype)); return MPI_SUCCESS; }
+int MPI_Scatterv(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); if (is_in_place(recvbuf)) return MPI_SUCCESS; return typed_copy(BUF_AT(sendbuf, (displs ? displs[0] : 0) * get_type_extent(sendtype)), sendcounts ? sendcounts[0] : 0, sendtype, recvbuf, recvcount, recvtype); }
+int MPI_Scatterv_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm) { CHECK_ROOT(root); if (is_in_place(recvbuf)) return MPI_SUCCESS; return typed_copy(BUF_AT(sendbuf, (displs ? displs[0] : 0) * get_type_extent(sendtype)), sendcounts ? sendcounts[0] : 0, sendtype, recvbuf, recvcount, recvtype); }
 int MPI_Scatterv_init(const void *sendbuf, const int sendcounts[], const int displs[], MPI_Datatype sendtype, void *recvbuf, int recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Scatterv_init_c(const void *sendbuf, const MPI_Count sendcounts[], const MPI_Aint displs[], MPI_Datatype sendtype, void *recvbuf, MPI_Count recvcount, MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
@@ -2455,10 +3168,12 @@ int MPI_Send_init(const void *buf, int count, MPI_Datatype datatype, int dest, i
 int MPI_Send_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) {
     int err = p2p_check(comm, count, dest, tag, 0);
     if (err != MPI_SUCCESS) return err;
+    if (!type_get(datatype)) return MPI_ERR_TYPE;
     P_REQ_ALLOC(id, request);
     if (!r) return MPI_ERR_NO_MEM;
     r->coll_type = 101; r->sendbuf = buf; r->sendcount = count; r->sendtype = datatype; r->root = dest; r->tag = tag; r->comm = comm;
     r->synchronous = 0; r->p2p_req = MPI_REQUEST_NULL;
+    persist_hold(r, datatype, MPI_DATATYPE_NULL);
     return MPI_SUCCESS;
 }
 int MPI_Sendrecv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, int dest, int sendtag, void *recvbuf, int recvcount, MPI_Datatype recvtype, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_c(sendbuf, sendcount, sendtype, dest, sendtag, recvbuf, recvcount, recvtype, source, recvtag, comm, status); }
@@ -2551,9 +3266,17 @@ int MPI_Status_get_error(const MPI_Status *status, int *error) { if (!status || 
 int MPI_Status_get_source(const MPI_Status *status, int *source) { if (!status || !source) return MPI_ERR_ARG; *source = status->MPI_SOURCE; return MPI_SUCCESS; }
 int MPI_Status_get_tag(const MPI_Status *status, int *tag) { if (!status || !tag) return MPI_ERR_ARG; *tag = status->MPI_TAG; return MPI_SUCCESS; }
 int MPI_Status_set_cancelled(MPI_Status *status, int flag) { if(status)status->MPI_internal[STATUS_CANCELLED_IDX]=flag; return MPI_SUCCESS; }
-int MPI_Status_set_elements(MPI_Status *status, MPI_Datatype datatype, int count) { set_status_count(status, count*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Status_set_elements_c(MPI_Status *status, MPI_Datatype datatype, MPI_Count count) { set_status_count(status, count*get_type_size(datatype)); return MPI_SUCCESS; }
-int MPI_Status_set_elements_x(MPI_Status *status, MPI_Datatype datatype, MPI_Count count) { set_status_count(status, count*get_type_size(datatype)); return MPI_SUCCESS; }
+/* Set the count of status to the packed size of count basic elements of datatype. */
+static int set_elements(MPI_Status *status, MPI_Datatype datatype, MPI_Count count) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (count < 0) return MPI_ERR_COUNT;
+    set_status_count(status, bytes_of_elements(t, count));
+    return MPI_SUCCESS;
+}
+int MPI_Status_set_elements(MPI_Status *status, MPI_Datatype datatype, int count) { return set_elements(status, datatype, count); }
+int MPI_Status_set_elements_c(MPI_Status *status, MPI_Datatype datatype, MPI_Count count) { return set_elements(status, datatype, count); }
+int MPI_Status_set_elements_x(MPI_Status *status, MPI_Datatype datatype, MPI_Count count) { return set_elements(status, datatype, count); }
 int MPI_Status_set_error(MPI_Status *status, int error) { if(status)status->MPI_ERROR=error; return MPI_SUCCESS; }
 int MPI_Status_set_source(MPI_Status *status, int source) { if(status)status->MPI_SOURCE=source; return MPI_SUCCESS; }
 int MPI_Status_set_tag(MPI_Status *status, int tag) { if(status)status->MPI_TAG=tag; return MPI_SUCCESS; }
@@ -2608,19 +3331,406 @@ int MPI_Topo_test(MPI_Comm comm, int *status) {
     return MPI_SUCCESS;
 }
 
-int MPI_Type_commit(MPI_Datatype *datatype) { return MPI_SUCCESS; }
-int MPI_Type_contiguous(int count, MPI_Datatype oldtype, MPI_Datatype *newtype) { return MPI_Type_contiguous_c(count, oldtype, newtype); }
-int MPI_Type_contiguous_c(MPI_Count count, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype) { int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES) { custom_type_sizes[id]=count*get_type_size(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); custom_type_extents[id]=count*get_type_extent(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_create_darray(int size, int rank, int ndims, const int array_of_gsizes[], const int array_of_distribs[], const int array_of_dargs[], const int array_of_psizes[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total=1; for(int i=0;i<ndims;i++)total*=array_of_gsizes[i]; custom_type_sizes[id]=total*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_create_darray_c(int size, int rank, int ndims, const MPI_Count array_of_gsizes[], const int array_of_distribs[], const int array_of_dargs[], const int array_of_psizes[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total=1; for(int i=0;i<ndims;i++)total*=array_of_gsizes[i]; custom_type_sizes[id]=total*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_create_hindexed(int count, const int array_of_blocklengths[], const MPI_Aint array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*get_type_extent(oldtype); MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_create_hindexed_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*get_type_extent(oldtype); MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_create_hindexed_block(int count, int blocklength, const MPI_Aint array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); MPI_Aint min_lb=0, max_ub=0; int has_b=0; for(int i=0;i<count;i++){ MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blocklength*get_type_extent(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; has_b=1; } custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; } } return MPI_SUCCESS; }
-int MPI_Type_create_hindexed_block_c(MPI_Count count, MPI_Count blocklength, const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); MPI_Aint min_lb=0, max_ub=0; int has_b=0; for(int i=0;i<count;i++){ MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blocklength*get_type_extent(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; has_b=1; } custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; } } return MPI_SUCCESS; }
-int MPI_Type_create_hvector(int count, int blocklength, MPI_Aint stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { return MPI_Type_create_hvector_c(count,blocklength,stride,oldtype,newtype); }
-int MPI_Type_create_hvector_c(MPI_Count count, MPI_Count blocklength, MPI_Count stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); custom_type_extents[id]=(count>0&&blocklength>0)?(stride*(count-1)+blocklength*get_type_extent(oldtype)):0; } } return MPI_SUCCESS; }
-int MPI_Type_create_indexed_block(int count, int blocklength, const int array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ if(blocklength==0||count==0){ custom_type_sizes[id]=0; custom_type_lbs[id]=0; custom_type_extents[id]=0; custom_type_true_lbs[id]=0; return MPI_SUCCESS; } custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blocklength*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_create_indexed_block_c(MPI_Count count, MPI_Count blocklength, const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ if(blocklength==0||count==0){ custom_type_sizes[id]=0; custom_type_lbs[id]=0; custom_type_extents[id]=0; custom_type_true_lbs[id]=0; return MPI_SUCCESS; } custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blocklength*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
+/* --- Datatype constructors (MPI-5.0 Section 5.1) --- */
+/* The constructors take their counts and displacements as int, MPI_Aint or MPI_Count. */
+enum arg_kind { ARG_INT, ARG_AINT, ARG_COUNT };
+static MPI_Count arg_at(const void *a, enum arg_kind kind, MPI_Count i) {
+    switch (kind) {
+    case ARG_INT: return ((const int *)a)[i];
+    case ARG_AINT: return ((const MPI_Aint *)a)[i];
+    default: return ((const MPI_Count *)a)[i];
+    }
+}
+
+/* Check the old datatype and the result argument of a constructor. */
+static int check_constructor(MPI_Datatype oldtype, MPI_Datatype *newtype, struct dtype **old) {
+    if (!newtype) return MPI_ERR_ARG;
+    *newtype = MPI_DATATYPE_NULL; /* what the user gets if the constructor fails */
+    *old = type_get(oldtype);
+    return *old ? MPI_SUCCESS : MPI_ERR_TYPE;
+}
+
+/* Hand the new datatype t to the user, or free it if err is not MPI_SUCCESS. On failure
+ * the user's handle is MPI_DATATYPE_NULL. */
+static int type_return(struct dtype *t, int err, MPI_Datatype *newtype) {
+    if (err != MPI_SUCCESS) { type_release(t); *newtype = MPI_DATATYPE_NULL; return err; }
+    t->user_refs = 1;
+    *newtype = t->handle;
+    return MPI_SUCCESS;
+}
+
+/* A datatype that is one block of count copies of old: MPI_Type_contiguous, MPI_Type_dup
+ * and MPI_Type_create_resized. */
+static struct dtype *type_one_block(struct dtype *old, MPI_Count count) {
+    struct dtype *t = type_alloc(LAYOUT_BLOCKS, 1);
+    if (!t) return NULL;
+    set_block(t, 0, 0, count, old);
+    type_finish(t);
+    return t;
+}
+
+static int type_contiguous(MPI_Count count, MPI_Datatype oldtype, MPI_Datatype *newtype, int large) {
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (!(t = type_one_block(old, count))) return MPI_ERR_NO_MEM;
+    err = type_set_combiner(t, MPI_COMBINER_CONTIGUOUS, large, 1, 1);
+    if (err == MPI_SUCCESS) { put_count(t, count); put_type(t, old); }
+    return type_return(t, err, newtype);
+}
+
+/* MPI_Type_vector, with the stride in extents of oldtype, and MPI_Type_create_hvector,
+ * with the stride in bytes. */
+static int type_vector(int combiner, MPI_Count count, MPI_Count blocklength, MPI_Count stride, MPI_Datatype oldtype, MPI_Datatype *newtype, int large) {
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (blocklength < 0) return MPI_ERR_ARG;
+    if (!(t = type_alloc(LAYOUT_VECTOR, 1))) return MPI_ERR_NO_MEM;
+    t->count = count;
+    t->blocklen = blocklength;
+    t->stride = (MPI_Aint)(combiner == MPI_COMBINER_HVECTOR ? stride : stride * (old->ub - old->lb));
+    t->children[0] = old;
+    type_ref(old);
+    type_finish(t);
+    err = type_set_combiner(t, combiner, large, 3, 1);
+    if (err == MPI_SUCCESS) {
+        put_count(t, count);
+        put_count(t, blocklength);
+        if (combiner == MPI_COMBINER_HVECTOR) put_addr(t, stride); else put_count(t, stride);
+        put_type(t, old);
+    }
+    return type_return(t, err, newtype);
+}
+
+/* MPI_Type_indexed, MPI_Type_create_hindexed, MPI_Type_create_indexed_block and
+ * MPI_Type_create_hindexed_block. The block variants have the single block length
+ * blocklength. The h variants take displacements in bytes, the others in extents of
+ * oldtype. */
+static int type_indexed(int combiner, MPI_Count count, const void *blocklengths, MPI_Count blocklength, enum arg_kind blen_kind, const void *displacements, enum arg_kind disp_kind, MPI_Datatype oldtype, MPI_Datatype *newtype, int large) {
+    int block = combiner == MPI_COMBINER_INDEXED_BLOCK || combiner == MPI_COMBINER_HINDEXED_BLOCK;
+    int in_bytes = combiner == MPI_COMBINER_HINDEXED || combiner == MPI_COMBINER_HINDEXED_BLOCK;
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (count > 0 && (!displacements || (!block && !blocklengths))) return MPI_ERR_ARG;
+    if (block && blocklength < 0) return MPI_ERR_ARG;
+    for (MPI_Count j = 0; j < count && !block; j++)
+        if (arg_at(blocklengths, blen_kind, j) < 0) return MPI_ERR_ARG;
+    if (!(t = type_alloc(LAYOUT_BLOCKS, count))) return MPI_ERR_NO_MEM;
+    MPI_Aint unit = in_bytes ? 1 : old->ub - old->lb;
+    for (MPI_Count j = 0; j < count; j++)
+        set_block(t, j, (MPI_Aint)arg_at(displacements, disp_kind, j) * unit,
+                  block ? blocklength : arg_at(blocklengths, blen_kind, j), old);
+    type_finish(t);
+    err = type_set_combiner(t, combiner, large, 1 + (block ? 1 : count) + count, 1);
+    if (err == MPI_SUCCESS) {
+        put_count(t, count);
+        if (block) put_count(t, blocklength);
+        for (MPI_Count j = 0; j < count && !block; j++) put_count(t, arg_at(blocklengths, blen_kind, j));
+        for (MPI_Count j = 0; j < count; j++) {
+            MPI_Count d = arg_at(displacements, disp_kind, j);
+            if (in_bytes) put_addr(t, d); else put_count(t, d);
+        }
+        put_type(t, old);
+    }
+    return type_return(t, err, newtype);
+}
+
+static int type_struct(MPI_Count count, const void *blocklengths, enum arg_kind blen_kind, const void *displacements, enum arg_kind disp_kind, const MPI_Datatype types[], MPI_Datatype *newtype, int large) {
+    struct dtype *t;
+    if (!newtype) return MPI_ERR_ARG;
+    *newtype = MPI_DATATYPE_NULL;
+    if (count < 0) return MPI_ERR_COUNT;
+    if (count > 0 && (!blocklengths || !displacements || !types)) return MPI_ERR_ARG;
+    for (MPI_Count j = 0; j < count; j++) {
+        if (!type_get(types[j])) return MPI_ERR_TYPE;
+        if (arg_at(blocklengths, blen_kind, j) < 0) return MPI_ERR_ARG;
+    }
+    if (!(t = type_alloc(LAYOUT_BLOCKS, count))) return MPI_ERR_NO_MEM;
+    for (MPI_Count j = 0; j < count; j++)
+        set_block(t, j, (MPI_Aint)arg_at(displacements, disp_kind, j), arg_at(blocklengths, blen_kind, j), type_get(types[j]));
+    type_finish(t);
+    /* Without explicit bounds, the extent is rounded up to a multiple of the largest
+     * alignment of an element, as for a C struct (Section 5.1.6). */
+    if (!t->markers && t->size > 0) {
+        MPI_Aint ex = t->ub - t->lb, rem = ((ex % t->align) + t->align) % t->align;
+        if (rem) t->ub += t->align - rem;
+    }
+    int err = type_set_combiner(t, MPI_COMBINER_STRUCT, large, 1 + 2 * count, count);
+    if (err == MPI_SUCCESS) {
+        put_count(t, count);
+        for (MPI_Count j = 0; j < count; j++) put_count(t, arg_at(blocklengths, blen_kind, j));
+        for (MPI_Count j = 0; j < count; j++) put_addr(t, arg_at(displacements, disp_kind, j));
+        for (MPI_Count j = 0; j < count; j++) put_type(t, type_get(types[j]));
+    }
+    return type_return(t, err, newtype);
+}
+
+static int type_resized(MPI_Datatype oldtype, MPI_Count lb, MPI_Count extent, MPI_Datatype *newtype, int large) {
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (!(t = type_one_block(old, 1))) return MPI_ERR_NO_MEM;
+    t->lb = (MPI_Aint)lb;
+    t->ub = (MPI_Aint)(lb + extent);
+    t->markers = 1;
+    err = type_set_combiner(t, MPI_COMBINER_RESIZED, large, 2, 1);
+    if (err == MPI_SUCCESS) { put_addr(t, lb); put_addr(t, extent); put_type(t, old); }
+    return type_return(t, err, newtype);
+}
+
+/* One dimension of a subarray or a distributed array: nblocks blocks of copies of prev,
+ * block j starting offsets[j] copies in and blens[j] copies long. The bounds are 0 and
+ * size copies of prev. The reference to prev passes to the new datatype, which is NULL if
+ * memory runs out. */
+static struct dtype *type_dimension(struct dtype *prev, MPI_Count nblocks, const MPI_Count *offsets, const MPI_Count *blens, MPI_Count size) {
+    struct dtype *t = type_alloc(LAYOUT_BLOCKS, nblocks);
+    if (t) {
+        MPI_Aint ex = prev->ub - prev->lb;
+        for (MPI_Count j = 0; j < nblocks; j++) set_block(t, j, (MPI_Aint)offsets[j] * ex, blens[j], prev);
+        type_finish(t);
+        t->lb = 0;
+        t->ub = (MPI_Aint)size * ex;
+        t->markers = 1;
+    }
+    type_release(prev);
+    return t;
+}
+
+static int type_subarray(int ndims, const void *sizes, const void *subsizes, const void *starts, enum arg_kind kind, int order, MPI_Datatype oldtype, MPI_Datatype *newtype, int large) {
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (ndims <= 0 || !sizes || !subsizes || !starts || (order != MPI_ORDER_C && order != MPI_ORDER_FORTRAN)) return MPI_ERR_ARG;
+    for (int i = 0; i < ndims; i++) {
+        MPI_Count n = arg_at(sizes, kind, i), m = arg_at(subsizes, kind, i), s = arg_at(starts, kind, i);
+        if (n <= 0 || m <= 0 || m > n || s < 0 || s > n - m) return MPI_ERR_ARG;
+    }
+    /* The innermost dimension is the last in C order and the first in Fortran order. */
+    t = old;
+    type_ref(t);
+    for (int k = 0; k < ndims && t; k++) {
+        int i = order == MPI_ORDER_C ? ndims - 1 - k : k;
+        MPI_Count start = arg_at(starts, kind, i), subsize = arg_at(subsizes, kind, i);
+        t = type_dimension(t, 1, &start, &subsize, arg_at(sizes, kind, i));
+    }
+    if (!t) return MPI_ERR_NO_MEM;
+    err = type_set_combiner(t, MPI_COMBINER_SUBARRAY, large, 2 + 3 * (MPI_Count)ndims, 1);
+    if (err == MPI_SUCCESS) {
+        put_int(t, ndims);
+        for (int i = 0; i < ndims; i++) put_count(t, arg_at(sizes, kind, i));
+        for (int i = 0; i < ndims; i++) put_count(t, arg_at(subsizes, kind, i));
+        for (int i = 0; i < ndims; i++) put_count(t, arg_at(starts, kind, i));
+        put_int(t, order);
+        put_type(t, old);
+    }
+    return type_return(t, err, newtype);
+}
+
+/* The function cyclic() of Section 5.1.4: the part of one dimension of gsize copies of
+ * prev that process r of psize holds, in blocks of darg copies. Block and undistributed
+ * dimensions reduce to cyclic ones. */
+static struct dtype *type_darray_dimension(struct dtype *prev, MPI_Count gsize, int distrib, int darg, int psize, int r) {
+    MPI_Count d;
+    if (distrib == MPI_DISTRIBUTE_NONE) d = gsize;
+    else if (darg != MPI_DISTRIBUTE_DFLT_DARG) d = darg;
+    else if (distrib == MPI_DISTRIBUTE_BLOCK) d = (gsize + psize - 1) / psize;
+    else d = 1;
+    MPI_Count nblocks = (gsize + d - 1) / d, count = nblocks / psize, last = d;
+    if (r < nblocks - count * psize) count++;
+    MPI_Count in_last_cycle = gsize % (psize * d);
+    if (in_last_cycle != 0) {
+        last = in_last_cycle - d * r;
+        if (last > d || last <= 0) last = d;
+    }
+    size_t n = count > 0 ? (size_t)count : 1;
+    MPI_Count *offsets = (MPI_Count *)malloc(n * sizeof(MPI_Count));
+    MPI_Count *blens = (MPI_Count *)malloc(n * sizeof(MPI_Count));
+    if (!offsets || !blens) { free(offsets); free(blens); type_release(prev); return NULL; }
+    for (MPI_Count b = 0; b < count; b++) {
+        offsets[b] = r * d + b * psize * d;
+        blens[b] = b == count - 1 ? last : d;
+    }
+    struct dtype *t = type_dimension(prev, count, offsets, blens, gsize);
+    free(offsets);
+    free(blens);
+    return t;
+}
+
+static int type_darray(int size, int rank, int ndims, const void *gsizes, enum arg_kind kind, const int distribs[], const int dargs[], const int psizes[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype, int large) {
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (size <= 0 || rank < 0 || rank >= size || ndims <= 0 || !gsizes || !distribs || !dargs || !psizes ||
+        (order != MPI_ORDER_C && order != MPI_ORDER_FORTRAN))
+        return MPI_ERR_ARG;
+    MPI_Count nprocs = 1;
+    for (int i = 0; i < ndims; i++) {
+        MPI_Count g = arg_at(gsizes, kind, i);
+        int d = distribs[i], a = dargs[i], p = psizes[i];
+        if (g <= 0 || p <= 0 || nprocs * p > size) return MPI_ERR_ARG;
+        if (d != MPI_DISTRIBUTE_BLOCK && d != MPI_DISTRIBUTE_CYCLIC && d != MPI_DISTRIBUTE_NONE) return MPI_ERR_ARG;
+        if (d == MPI_DISTRIBUTE_NONE ? p != 1 : a != MPI_DISTRIBUTE_DFLT_DARG && a <= 0) return MPI_ERR_ARG;
+        if (d == MPI_DISTRIBUTE_BLOCK && a != MPI_DISTRIBUTE_DFLT_DARG && (MPI_Count)a * p < g) return MPI_ERR_ARG;
+        nprocs *= p;
+    }
+    if (nprocs != size) return MPI_ERR_ARG;
+    /* The coordinates of rank in the row-major process grid. */
+    int *coords = (int *)malloc((size_t)ndims * sizeof(int));
+    if (!coords) return MPI_ERR_NO_MEM;
+    for (int i = 0, rest = rank, stride = size; i < ndims; i++) {
+        stride /= psizes[i];
+        coords[i] = rest / stride;
+        rest %= stride;
+    }
+    t = old;
+    type_ref(t);
+    for (int k = 0; k < ndims && t; k++) {
+        int i = order == MPI_ORDER_C ? ndims - 1 - k : k;
+        t = type_darray_dimension(t, arg_at(gsizes, kind, i), distribs[i], dargs[i], psizes[i], coords[i]);
+    }
+    free(coords);
+    if (!t) return MPI_ERR_NO_MEM;
+    err = type_set_combiner(t, MPI_COMBINER_DARRAY, large, 4 + 4 * (MPI_Count)ndims, 1);
+    if (err == MPI_SUCCESS) {
+        put_int(t, size);
+        put_int(t, rank);
+        put_int(t, ndims);
+        for (int i = 0; i < ndims; i++) put_count(t, arg_at(gsizes, kind, i));
+        for (int i = 0; i < ndims; i++) put_int(t, distribs[i]);
+        for (int i = 0; i < ndims; i++) put_int(t, dargs[i]);
+        for (int i = 0; i < ndims; i++) put_int(t, psizes[i]);
+        put_int(t, order);
+        put_type(t, old);
+    }
+    return type_return(t, err, newtype);
+}
+
+/* The datatypes that MPI_Type_create_f90_integer, _real and _complex return are unnamed
+ * predefined datatypes: the same arguments give the same handle, which cannot be freed
+ * (Section 19.1.9). The sizes follow the "external32" rules of that section. */
+struct f90_type { int combiner, p, r; struct dtype *t; };
+static struct f90_type *f90_types = NULL;
+static int num_f90_types = 0, f90_types_cap = 0;
+
+static int type_f90(int combiner, int p, int r, MPI_Datatype *newtype) {
+    static const MPI_Datatype reals[] = { MPI_REAL4, MPI_REAL8, MPI_REAL16 };
+    static const MPI_Datatype complexes[] = { MPI_COMPLEX8, MPI_COMPLEX16, MPI_COMPLEX32 };
+    MPI_Datatype base;
+    int pp = p == MPI_UNDEFINED ? 0 : p, rr = r == MPI_UNDEFINED ? 0 : r;
+    if (!newtype) return MPI_ERR_ARG;
+    *newtype = MPI_DATATYPE_NULL;
+    if (pp < 0 || rr < 0) return MPI_ERR_ARG;
+    /* MPI_Type_create_f90_real and _complex need p or r, and _integer needs r (Section
+     * 19.1.9). */
+    if (r == MPI_UNDEFINED && (p == MPI_UNDEFINED || combiner == MPI_COMBINER_F90_INTEGER)) return MPI_ERR_ARG;
+    if (combiner == MPI_COMBINER_F90_INTEGER) {
+        if (rr > 38) return MPI_ERR_ARG;
+        base = rr <= 2 ? MPI_INTEGER1 : rr <= 4 ? MPI_INTEGER2 : rr <= 9 ? MPI_INTEGER4 : rr <= 18 ? MPI_INTEGER8 : MPI_INTEGER16;
+    } else {
+        if (pp > 33 || rr > 4931) return MPI_ERR_ARG;
+        int k = pp > 15 || rr > 307 ? 2 : pp > 6 || rr > 37 ? 1 : 0;
+        base = combiner == MPI_COMBINER_F90_REAL ? reals[k] : complexes[k];
+    }
+    for (int i = 0; i < num_f90_types; i++) {
+        struct f90_type *f = &f90_types[i];
+        if (f->combiner == combiner && f->p == p && f->r == r) { *newtype = f->t->handle; return MPI_SUCCESS; }
+    }
+    if (grow_array((void **)&f90_types, &f90_types_cap, num_f90_types + 1, sizeof(*f90_types)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    struct dtype *t = type_one_block(type_get(base), 1);
+    if (!t) return MPI_ERR_NO_MEM;
+    t->predefined = t->committed = 1;
+    int err = type_set_combiner(t, combiner, 0, 2, 0);
+    if (err != MPI_SUCCESS) { type_release(t); return err; }
+    if (combiner != MPI_COMBINER_F90_INTEGER) put_int(t, p);
+    put_int(t, r);
+    f90_types[num_f90_types++] = (struct f90_type){ combiner, p, r, t };
+    *newtype = t->handle;
+    return MPI_SUCCESS;
+}
+
+static int type_envelope(MPI_Datatype datatype, MPI_Count *ni, MPI_Count *na, MPI_Count *nc, MPI_Count *nd, int *combiner) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (!ni || !na || !nc || !nd || !combiner) return MPI_ERR_ARG;
+    *ni = t->ni; *na = t->na; *nc = t->nc; *nd = t->nd;
+    *combiner = t->combiner;
+    return MPI_SUCCESS;
+}
+
+/* The datatypes returned are the handles of the datatypes used in the constructor. A
+ * derived one gets another reference, which the user frees with MPI_Type_free. */
+static int type_contents(MPI_Datatype datatype, MPI_Count max_integers, MPI_Count max_addresses, MPI_Count max_large_counts, MPI_Count max_datatypes, int ints[], MPI_Aint addrs[], MPI_Count counts[], MPI_Datatype types[]) {
+    struct dtype *t = type_get(datatype);
+    if (!t || t->combiner == MPI_COMBINER_NAMED) return MPI_ERR_TYPE;
+    if (max_integers < t->ni || max_addresses < t->na || max_large_counts < t->nc || max_datatypes < t->nd) return MPI_ERR_ARG;
+    if ((t->ni && !ints) || (t->na && !addrs) || (t->nc && !counts) || (t->nd && !types)) return MPI_ERR_ARG;
+    if (t->ni) memcpy(ints, t->ints, (size_t)t->ni * sizeof(int));
+    if (t->na) memcpy(addrs, t->addrs, (size_t)t->na * sizeof(MPI_Aint));
+    if (t->nc) memcpy(counts, t->counts, (size_t)t->nc * sizeof(MPI_Count));
+    for (MPI_Count j = 0; j < t->nd; j++) {
+        struct dtype *c = type_get(t->types[j]);
+        types[j] = t->types[j];
+        if (!c->predefined) { type_ref(c); c->user_refs++; }
+    }
+    return MPI_SUCCESS;
+}
+
+static int type_extent(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent, int true_extent) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    *lb = true_extent ? t->true_lb : t->lb;
+    *extent = true_extent ? t->true_ub - t->true_lb : t->ub - t->lb;
+    return MPI_SUCCESS;
+}
+
+static int type_size(MPI_Datatype datatype, MPI_Count *size) {
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    if (!size) return MPI_ERR_ARG;
+    *size = t->size;
+    return MPI_SUCCESS;
+}
+
+int MPI_Type_commit(MPI_Datatype *datatype) {
+    if (!datatype) return MPI_ERR_ARG;
+    struct dtype *t = type_get(*datatype);
+    if (!t) return MPI_ERR_TYPE;
+    t->committed = 1;
+    return MPI_SUCCESS;
+}
+int MPI_Type_contiguous(int count, MPI_Datatype oldtype, MPI_Datatype *newtype) { return type_contiguous(count, oldtype, newtype, 0); }
+int MPI_Type_contiguous_c(MPI_Count count, MPI_Datatype oldtype, MPI_Datatype *newtype) { return type_contiguous(count, oldtype, newtype, 1); }
+int MPI_Type_create_darray(int size, int rank, int ndims, const int array_of_gsizes[], const int array_of_distribs[], const int array_of_dargs[], const int array_of_psizes[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_darray(size, rank, ndims, array_of_gsizes, ARG_INT, array_of_distribs, array_of_dargs, array_of_psizes, order, oldtype, newtype, 0);
+}
+int MPI_Type_create_darray_c(int size, int rank, int ndims, const MPI_Count array_of_gsizes[], const int array_of_distribs[], const int array_of_dargs[], const int array_of_psizes[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_darray(size, rank, ndims, array_of_gsizes, ARG_COUNT, array_of_distribs, array_of_dargs, array_of_psizes, order, oldtype, newtype, 1);
+}
+int MPI_Type_create_hindexed(int count, const int array_of_blocklengths[], const MPI_Aint array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_HINDEXED, count, array_of_blocklengths, 0, ARG_INT, array_of_displacements, ARG_AINT, oldtype, newtype, 0);
+}
+int MPI_Type_create_hindexed_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_HINDEXED, count, array_of_blocklengths, 0, ARG_COUNT, array_of_displacements, ARG_COUNT, oldtype, newtype, 1);
+}
+int MPI_Type_create_hindexed_block(int count, int blocklength, const MPI_Aint array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_HINDEXED_BLOCK, count, NULL, blocklength, ARG_INT, array_of_displacements, ARG_AINT, oldtype, newtype, 0);
+}
+int MPI_Type_create_hindexed_block_c(MPI_Count count, MPI_Count blocklength, const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_HINDEXED_BLOCK, count, NULL, blocklength, ARG_COUNT, array_of_displacements, ARG_COUNT, oldtype, newtype, 1);
+}
+int MPI_Type_create_hvector(int count, int blocklength, MPI_Aint stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { return type_vector(MPI_COMBINER_HVECTOR, count, blocklength, stride, oldtype, newtype, 0); }
+int MPI_Type_create_hvector_c(MPI_Count count, MPI_Count blocklength, MPI_Count stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { return type_vector(MPI_COMBINER_HVECTOR, count, blocklength, stride, oldtype, newtype, 1); }
+int MPI_Type_create_indexed_block(int count, int blocklength, const int array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_INDEXED_BLOCK, count, NULL, blocklength, ARG_INT, array_of_displacements, ARG_INT, oldtype, newtype, 0);
+}
+int MPI_Type_create_indexed_block_c(MPI_Count count, MPI_Count blocklength, const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_INDEXED_BLOCK, count, NULL, blocklength, ARG_COUNT, array_of_displacements, ARG_COUNT, oldtype, newtype, 1);
+}
 int MPI_Type_create_keyval(MPI_Type_copy_attr_function *type_copy_attr_fn, MPI_Type_delete_attr_function *type_delete_attr_fn, int *type_keyval, void *extra_state) {
     if (!type_keyval) return MPI_ERR_ARG;
     struct keyval *kv = keyval_create(OBJ_TYPE, type_keyval, extra_state);
@@ -2631,41 +3741,52 @@ int MPI_Type_create_keyval(MPI_Type_copy_attr_function *type_copy_attr_fn, MPI_T
     kv->delete_fn.type = type_delete_attr_fn;
     return MPI_SUCCESS;
 }
-int MPI_Type_create_resized(MPI_Datatype oldtype, MPI_Aint lb, MPI_Aint extent, MPI_Datatype *newtype) { return MPI_Type_create_resized_c(oldtype,lb,extent,newtype); }
-int MPI_Type_create_resized_c(MPI_Datatype oldtype, MPI_Count lb, MPI_Count extent, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=get_type_size(oldtype); custom_type_lbs[id]=lb; custom_type_extents[id]=extent; custom_type_true_lbs[id]=get_type_true_lb(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_create_struct(int count, const int array_of_blocklengths[], const MPI_Aint array_of_displacements[], const MPI_Datatype array_of_types[], MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Aint min_lb=0,max_ub=0,min_tlb=0; int has_l=0,has_u=0,has_t=0; MPI_Count packed=0; for(int i=0;i<count;i++){ int tid=(int)(intptr_t)array_of_types[i]; MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; if(tid==516){ min_lb=disp; has_l=1; }else if(tid==517){ max_ub=disp; has_u=1; }else{ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; MPI_Aint lb=disp+get_type_lb(array_of_types[i]); MPI_Aint ub=disp+blen*get_type_extent(array_of_types[i]); MPI_Aint tlb=disp+get_type_true_lb(array_of_types[i]); if(!has_u||ub>max_ub){ max_ub=ub; has_u=1; } if(!has_l||lb<min_lb){ min_lb=lb; has_l=1; } if(!has_t||tlb<min_tlb){ min_tlb=tlb; has_t=1; } packed+=blen*get_type_size(array_of_types[i]); } } custom_type_lbs[id]=has_l?min_lb:(has_t?min_tlb:0); custom_type_extents[id]=(has_u||has_l)?(max_ub-min_lb):packed; custom_type_sizes[id]=packed; custom_type_true_lbs[id]=has_t?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_create_struct_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], const MPI_Datatype array_of_types[], MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Aint min_lb=0,max_ub=0,min_tlb=0; int has_l=0,has_u=0,has_t=0; MPI_Count packed=0; for(int i=0;i<count;i++){ int tid=(int)(intptr_t)array_of_types[i]; MPI_Aint disp=array_of_displacements?array_of_displacements[i]:0; if(tid==516){ min_lb=disp; has_l=1; }else if(tid==517){ max_ub=disp; has_u=1; }else{ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; MPI_Aint lb=disp+get_type_lb(array_of_types[i]); MPI_Aint ub=disp+blen*get_type_extent(array_of_types[i]); MPI_Aint tlb=disp+get_type_true_lb(array_of_types[i]); if(!has_u||ub>max_ub){ max_ub=ub; has_u=1; } if(!has_l||lb<min_lb){ min_lb=lb; has_l=1; } if(!has_t||tlb<min_tlb){ min_tlb=tlb; has_t=1; } packed+=blen*get_type_size(array_of_types[i]); } } custom_type_lbs[id]=has_l?min_lb:(has_t?min_tlb:0); custom_type_extents[id]=(has_u||has_l)?(max_ub-min_lb):packed; custom_type_sizes[id]=packed; custom_type_true_lbs[id]=has_t?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_create_subarray(int ndims, const int array_of_sizes[], const int array_of_subsizes[], const int array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total_sub=1,total=1,start_off=0,mult=1; if(order==MPI_ORDER_C){ for(int i=ndims-1;i>=0;i--){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; }else{ for(int i=0;i<ndims;i++){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; } custom_type_sizes[id]=total_sub*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype)+start_off*get_type_extent(oldtype); } } return MPI_SUCCESS; }
-int MPI_Type_create_subarray_c(int ndims, const MPI_Count array_of_sizes[], const MPI_Count array_of_subsizes[], const MPI_Count array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count total_sub=1,total=1,start_off=0,mult=1; if(order==MPI_ORDER_C){ for(int i=ndims-1;i>=0;i--){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; }else{ for(int i=0;i<ndims;i++){ total_sub*=array_of_subsizes[i]; start_off+=array_of_starts[i]*mult; mult*=array_of_sizes[i]; } total=mult; } custom_type_sizes[id]=total_sub*get_type_size(oldtype); custom_type_extents[id]=total*get_type_extent(oldtype); custom_type_lbs[id]=get_type_lb(oldtype)+start_off*get_type_extent(oldtype); } } return MPI_SUCCESS; }
+int MPI_Type_create_resized(MPI_Datatype oldtype, MPI_Aint lb, MPI_Aint extent, MPI_Datatype *newtype) { return type_resized(oldtype, lb, extent, newtype, 0); }
+int MPI_Type_create_resized_c(MPI_Datatype oldtype, MPI_Count lb, MPI_Count extent, MPI_Datatype *newtype) { return type_resized(oldtype, lb, extent, newtype, 1); }
+int MPI_Type_create_struct(int count, const int array_of_blocklengths[], const MPI_Aint array_of_displacements[], const MPI_Datatype array_of_types[], MPI_Datatype *newtype) {
+    return type_struct(count, array_of_blocklengths, ARG_INT, array_of_displacements, ARG_AINT, array_of_types, newtype, 0);
+}
+int MPI_Type_create_struct_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], const MPI_Datatype array_of_types[], MPI_Datatype *newtype) {
+    return type_struct(count, array_of_blocklengths, ARG_COUNT, array_of_displacements, ARG_COUNT, array_of_types, newtype, 1);
+}
+int MPI_Type_create_subarray(int ndims, const int array_of_sizes[], const int array_of_subsizes[], const int array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_subarray(ndims, array_of_sizes, array_of_subsizes, array_of_starts, ARG_INT, order, oldtype, newtype, 0);
+}
+int MPI_Type_create_subarray_c(int ndims, const MPI_Count array_of_sizes[], const MPI_Count array_of_subsizes[], const MPI_Count array_of_starts[], int order, MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_subarray(ndims, array_of_sizes, array_of_subsizes, array_of_starts, ARG_COUNT, order, oldtype, newtype, 1);
+}
 int MPI_Type_delete_attr(MPI_Datatype datatype, int type_keyval) {
     if (datatype == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     if (!keyval_lookup(OBJ_TYPE, type_keyval)) return MPI_ERR_KEYVAL;
     return attr_delete(OBJ_TYPE, (intptr_t)datatype, type_keyval);
 }
 int MPI_Type_dup(MPI_Datatype oldtype, MPI_Datatype *newtype) {
-    if (!newtype) return MPI_SUCCESS;
-    int id = allocate_type_id();
-    *newtype = (MPI_Datatype)(intptr_t)id;
-    if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) {
-        custom_type_sizes[id] = get_type_size(oldtype);
-        custom_type_extents[id] = get_type_extent(oldtype);
-        custom_type_lbs[id] = get_type_lb(oldtype);
+    struct dtype *old, *t;
+    int err = check_constructor(oldtype, newtype, &old);
+    if (err != MPI_SUCCESS) return err;
+    if (!(t = type_one_block(old, 1))) return MPI_ERR_NO_MEM;
+    t->committed = old->committed;
+    err = type_set_combiner(t, MPI_COMBINER_DUP, 0, 0, 1);
+    if (err == MPI_SUCCESS) {
+        put_type(t, old);
+        err = attr_copy_all(OBJ_TYPE, (intptr_t)oldtype, (intptr_t)t->handle);
     }
-    int err = attr_copy_all(OBJ_TYPE, (intptr_t)oldtype, (intptr_t)*newtype);
-    if (err != MPI_SUCCESS) {
-        if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) type_active[id] = 0;
-        *newtype = MPI_DATATYPE_NULL;
-    }
-    return err;
+    return type_return(t, err, newtype);
 }
 int MPI_Type_free(MPI_Datatype *datatype) {
-    if (!datatype || *datatype == MPI_DATATYPE_NULL) return MPI_SUCCESS;
-    /* If a delete callback fails, the datatype is not freed. */
-    int err = attr_delete_all(OBJ_TYPE, (intptr_t)*datatype);
-    if (err != MPI_SUCCESS) return err;
-    int id = (int)(intptr_t)*datatype;
-    if (id >= HANDLE_OFFSET && id < MAX_CUSTOM_TYPES) type_active[id] = 0;
-    drop_object_name(OBJ_TYPE, (intptr_t)*datatype);
+    if (!datatype) return MPI_ERR_ARG;
+    struct dtype *t = type_get(*datatype);
+    /* A handle the user has freed already may still name a datatype that another datatype
+     * or a request uses; freeing it again would drop their reference. */
+    if (!t || t->predefined || t->user_refs <= 0) return MPI_ERR_TYPE;
+    if (t->user_refs <= 1) {
+        /* If a delete callback fails, the datatype is not freed. */
+        int err = attr_delete_all(OBJ_TYPE, (intptr_t)*datatype);
+        if (err != MPI_SUCCESS) return err;
+        drop_object_name(OBJ_TYPE, (intptr_t)*datatype);
+    }
+    t->user_refs--;
+    type_release(t);
     *datatype = MPI_DATATYPE_NULL;
     return MPI_SUCCESS;
 }
@@ -2673,24 +3794,92 @@ int MPI_Type_free_keyval(int *type_keyval) { return keyval_free(OBJ_TYPE, type_k
 int MPI_Type_get_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val, int *flag) {
     return datatype == MPI_DATATYPE_NULL ? MPI_ERR_TYPE : attr_get(OBJ_TYPE, (intptr_t)datatype, type_keyval, attribute_val, flag);
 }
-int MPI_Type_get_contents(MPI_Datatype datatype, int max_integers, int max_addresses, int max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Datatype array_of_datatypes[]) { return MPI_SUCCESS; }
-int MPI_Type_get_contents_c(MPI_Datatype datatype, MPI_Count max_integers, MPI_Count max_addresses, MPI_Count max_large_counts, MPI_Count max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Count array_of_large_counts[], MPI_Datatype array_of_datatypes[]) { return MPI_SUCCESS; }
-int MPI_Type_get_envelope(MPI_Datatype datatype, int *num_integers, int *num_addresses, int *num_datatypes, int *combiner) { if(num_integers)*num_integers=0; if(num_addresses)*num_addresses=0; if(num_datatypes)*num_datatypes=0; if(combiner)*combiner=MPI_COMBINER_NAMED; return MPI_SUCCESS; }
-int MPI_Type_get_envelope_c(MPI_Datatype datatype, MPI_Count *num_integers, MPI_Count *num_addresses, MPI_Count *num_large_counts, MPI_Count *num_datatypes, int *combiner) { if(num_integers)*num_integers=0; if(num_addresses)*num_addresses=0; if(num_large_counts)*num_large_counts=0; if(num_datatypes)*num_datatypes=0; if(combiner)*combiner=MPI_COMBINER_NAMED; return MPI_SUCCESS; }
-int MPI_Type_get_extent(MPI_Datatype datatype, MPI_Aint *lb, MPI_Aint *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
-int MPI_Type_get_extent_c(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
-int MPI_Type_get_extent_x(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { if(lb)*lb=get_type_lb(datatype); if(extent)*extent=get_type_extent(datatype); return MPI_SUCCESS; }
+int MPI_Type_get_contents(MPI_Datatype datatype, int max_integers, int max_addresses, int max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Datatype array_of_datatypes[]) {
+    struct dtype *t = type_get(datatype);
+    /* A datatype made by a large-count constructor needs MPI_Type_get_contents_c (MPI-5.0 Section 5.1.13). */
+    if (t && t->nc > 0) return MPI_ERR_TYPE;
+    return type_contents(datatype, max_integers, max_addresses, 0, max_datatypes, array_of_integers, array_of_addresses, NULL, array_of_datatypes);
+}
+int MPI_Type_get_contents_c(MPI_Datatype datatype, MPI_Count max_integers, MPI_Count max_addresses, MPI_Count max_large_counts, MPI_Count max_datatypes, int array_of_integers[], MPI_Aint array_of_addresses[], MPI_Count array_of_large_counts[], MPI_Datatype array_of_datatypes[]) {
+    return type_contents(datatype, max_integers, max_addresses, max_large_counts, max_datatypes, array_of_integers, array_of_addresses, array_of_large_counts, array_of_datatypes);
+}
+int MPI_Type_get_envelope(MPI_Datatype datatype, int *num_integers, int *num_addresses, int *num_datatypes, int *combiner) {
+    MPI_Count ni = 0, na = 0, nc = 0, nd = 0;
+    if (!num_integers || !num_addresses || !num_datatypes) return MPI_ERR_ARG;
+    int err = type_envelope(datatype, &ni, &na, &nc, &nd, combiner);
+    if (err != MPI_SUCCESS) return err;
+    /* A datatype made by a large-count constructor needs MPI_Type_get_envelope_c (MPI-5.0 Section 5.1.13). */
+    if (nc > 0) return MPI_ERR_TYPE;
+    *num_integers = (int)ni;
+    *num_addresses = (int)na;
+    *num_datatypes = (int)nd;
+    return MPI_SUCCESS;
+}
+int MPI_Type_get_envelope_c(MPI_Datatype datatype, MPI_Count *num_integers, MPI_Count *num_addresses, MPI_Count *num_large_counts, MPI_Count *num_datatypes, int *combiner) { return type_envelope(datatype, num_integers, num_addresses, num_large_counts, num_datatypes, combiner); }
+int MPI_Type_get_extent(MPI_Datatype datatype, MPI_Aint *lb, MPI_Aint *extent) {
+    MPI_Count l = 0, e = 0;
+    if (!lb || !extent) return MPI_ERR_ARG;
+    int err = type_extent(datatype, &l, &e, 0);
+    if (err == MPI_SUCCESS) { *lb = (MPI_Aint)l; *extent = (MPI_Aint)e; }
+    return err;
+}
+int MPI_Type_get_extent_c(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { return lb && extent ? type_extent(datatype, lb, extent, 0) : MPI_ERR_ARG; }
+int MPI_Type_get_extent_x(MPI_Datatype datatype, MPI_Count *lb, MPI_Count *extent) { return lb && extent ? type_extent(datatype, lb, extent, 0) : MPI_ERR_ARG; }
 int MPI_Type_get_name(MPI_Datatype datatype, char *type_name, int *resultlen) {
     const char *default_name = predefined_type_name(datatype);
     return get_object_name(OBJ_TYPE, (intptr_t)datatype, default_name ? default_name : "", type_name, resultlen);
 }
-int MPI_Type_get_true_extent(MPI_Datatype datatype, MPI_Aint *true_lb, MPI_Aint *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Type_get_true_extent_c(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Type_get_true_extent_x(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { if(true_lb)*true_lb=get_type_true_lb(datatype); if(true_extent)*true_extent=get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Type_get_value_index(MPI_Datatype value_type, MPI_Datatype index_type, MPI_Datatype *pair_type) { if(pair_type)*pair_type=MPI_DATATYPE_NULL; return MPI_SUCCESS; }
-int MPI_Type_indexed(int count, const int array_of_blocklengths[], const int array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_indexed_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ MPI_Count sz=0; MPI_Aint min_lb=0, max_ub=0, min_tlb=0; int has_b=0; MPI_Aint old_ext=get_type_extent(oldtype); for(int i=0;i<count;i++){ MPI_Count blen=array_of_blocklengths?array_of_blocklengths[i]:1; if(blen==0)continue; sz+=blen*get_type_size(oldtype); MPI_Aint disp=(array_of_displacements?array_of_displacements[i]:0)*old_ext; MPI_Aint lb=disp+get_type_lb(oldtype); MPI_Aint ub=disp+blen*old_ext; MPI_Aint tlb=disp+get_type_true_lb(oldtype); if(!has_b||lb<min_lb)min_lb=lb; if(!has_b||ub>max_ub)max_ub=ub; if(!has_b||tlb<min_tlb)min_tlb=tlb; has_b=1; } custom_type_sizes[id]=sz; custom_type_lbs[id]=has_b?min_lb:0; custom_type_extents[id]=has_b?(max_ub-min_lb):0; custom_type_true_lbs[id]=has_b?min_tlb:0; } } return MPI_SUCCESS; }
-int MPI_Type_match_size(int typeclass, int size, MPI_Datatype *datatype) { if(datatype)*datatype=MPI_DATATYPE_NULL; return MPI_SUCCESS; }
+int MPI_Type_get_true_extent(MPI_Datatype datatype, MPI_Aint *true_lb, MPI_Aint *true_extent) {
+    MPI_Count l = 0, e = 0;
+    if (!true_lb || !true_extent) return MPI_ERR_ARG;
+    int err = type_extent(datatype, &l, &e, 1);
+    if (err == MPI_SUCCESS) { *true_lb = (MPI_Aint)l; *true_extent = (MPI_Aint)e; }
+    return err;
+}
+int MPI_Type_get_true_extent_c(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { return true_lb && true_extent ? type_extent(datatype, true_lb, true_extent, 1) : MPI_ERR_ARG; }
+int MPI_Type_get_true_extent_x(MPI_Datatype datatype, MPI_Count *true_lb, MPI_Count *true_extent) { return true_lb && true_extent ? type_extent(datatype, true_lb, true_extent, 1) : MPI_ERR_ARG; }
+/* Only the named pair types exist; any other combination gives MPI_DATATYPE_NULL (MPI-5.0
+ * Section 6.9.4). */
+int MPI_Type_get_value_index(MPI_Datatype value_type, MPI_Datatype index_type, MPI_Datatype *pair_type) {
+    static const struct { MPI_Datatype value, index, pair; } pairs[] = {
+        { MPI_FLOAT, MPI_INT, MPI_FLOAT_INT }, { MPI_DOUBLE, MPI_INT, MPI_DOUBLE_INT },
+        { MPI_LONG, MPI_INT, MPI_LONG_INT }, { MPI_INT, MPI_INT, MPI_2INT },
+        { MPI_SHORT, MPI_INT, MPI_SHORT_INT }, { MPI_LONG_DOUBLE, MPI_INT, MPI_LONG_DOUBLE_INT },
+        { MPI_REAL, MPI_REAL, MPI_2REAL }, { MPI_DOUBLE_PRECISION, MPI_DOUBLE_PRECISION, MPI_2DOUBLE_PRECISION },
+        { MPI_INTEGER, MPI_INTEGER, MPI_2INTEGER },
+    };
+    if (!pair_type) return MPI_ERR_ARG;
+    if (!type_get(value_type) || !type_get(index_type)) return MPI_ERR_TYPE;
+    *pair_type = MPI_DATATYPE_NULL;
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++)
+        if (pairs[i].value == value_type && pairs[i].index == index_type) *pair_type = pairs[i].pair;
+    return MPI_SUCCESS;
+}
+int MPI_Type_indexed(int count, const int array_of_blocklengths[], const int array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_INDEXED, count, array_of_blocklengths, 0, ARG_INT, array_of_displacements, ARG_INT, oldtype, newtype, 0);
+}
+int MPI_Type_indexed_c(MPI_Count count, const MPI_Count array_of_blocklengths[], const MPI_Count array_of_displacements[], MPI_Datatype oldtype, MPI_Datatype *newtype) {
+    return type_indexed(MPI_COMBINER_INDEXED, count, array_of_blocklengths, 0, ARG_COUNT, array_of_displacements, ARG_COUNT, oldtype, newtype, 1);
+}
+/* The Fortran datatype of a type class and a size in bytes (MPI-5.0 Section 19.1.9). */
+int MPI_Type_match_size(int typeclass, int size, MPI_Datatype *datatype) {
+    static const struct { int typeclass, size; MPI_Datatype type; } matches[] = {
+        { MPIX_TYPECLASS_LOGICAL, 1, MPI_LOGICAL1 }, { MPIX_TYPECLASS_LOGICAL, 2, MPI_LOGICAL2 },
+        { MPIX_TYPECLASS_LOGICAL, 4, MPI_LOGICAL4 }, { MPIX_TYPECLASS_LOGICAL, 8, MPI_LOGICAL8 },
+        { MPIX_TYPECLASS_LOGICAL, 16, MPI_LOGICAL16 },
+        { MPI_TYPECLASS_INTEGER, 1, MPI_INTEGER1 }, { MPI_TYPECLASS_INTEGER, 2, MPI_INTEGER2 },
+        { MPI_TYPECLASS_INTEGER, 4, MPI_INTEGER4 }, { MPI_TYPECLASS_INTEGER, 8, MPI_INTEGER8 },
+        { MPI_TYPECLASS_INTEGER, 16, MPI_INTEGER16 },
+        { MPI_TYPECLASS_REAL, 2, MPI_REAL2 }, { MPI_TYPECLASS_REAL, 4, MPI_REAL4 },
+        { MPI_TYPECLASS_REAL, 8, MPI_REAL8 }, { MPI_TYPECLASS_REAL, 16, MPI_REAL16 },
+        { MPI_TYPECLASS_COMPLEX, 4, MPI_COMPLEX4 }, { MPI_TYPECLASS_COMPLEX, 8, MPI_COMPLEX8 },
+        { MPI_TYPECLASS_COMPLEX, 16, MPI_COMPLEX16 }, { MPI_TYPECLASS_COMPLEX, 32, MPI_COMPLEX32 },
+    };
+    if (!datatype) return MPI_ERR_ARG;
+    for (size_t i = 0; i < sizeof(matches) / sizeof(matches[0]); i++)
+        if (matches[i].typeclass == typeclass && matches[i].size == size) { *datatype = matches[i].type; return MPI_SUCCESS; }
+    return MPI_ERR_ARG;
+}
 int MPI_Type_set_attr(MPI_Datatype datatype, int type_keyval, void *attribute_val) {
     return datatype == MPI_DATATYPE_NULL ? MPI_ERR_TYPE : attr_set(OBJ_TYPE, (intptr_t)datatype, type_keyval, attribute_val);
 }
@@ -2698,16 +3887,32 @@ int MPI_Type_set_name(MPI_Datatype datatype, const char *type_name) {
     if (datatype == MPI_DATATYPE_NULL) return MPI_ERR_TYPE;
     return set_object_name(OBJ_TYPE, (intptr_t)datatype, type_name);
 }
-int MPI_Type_size(MPI_Datatype datatype, int *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Type_size_c(MPI_Datatype datatype, MPI_Count *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Type_size_x(MPI_Datatype datatype, MPI_Count *size) { if(size)*size=get_type_size(datatype); return MPI_SUCCESS; }
-int MPI_Type_vector(int count, int blocklength, int stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { return MPI_Type_vector_c(count,blocklength,stride,oldtype,newtype); }
-int MPI_Type_vector_c(MPI_Count count, MPI_Count blocklength, MPI_Count stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { if(newtype){ int id=allocate_type_id(); *newtype=(MPI_Datatype)(intptr_t)id; if(id>=HANDLE_OFFSET&&id<MAX_CUSTOM_TYPES){ custom_type_sizes[id]=count*blocklength*get_type_size(oldtype); custom_type_lbs[id]=get_type_lb(oldtype); custom_type_extents[id]=(count>0)?((stride*(count-1)+blocklength)*get_type_extent(oldtype)):0; } } return MPI_SUCCESS; }
+int MPI_Type_size(MPI_Datatype datatype, int *size) {
+    MPI_Count n = 0;
+    if (!size) return MPI_ERR_ARG;
+    int err = type_size(datatype, &n);
+    if (err == MPI_SUCCESS) *size = n > INT_MAX ? MPI_UNDEFINED : (int)n;
+    return err;
+}
+int MPI_Type_size_c(MPI_Datatype datatype, MPI_Count *size) { return type_size(datatype, size); }
+int MPI_Type_size_x(MPI_Datatype datatype, MPI_Count *size) { return type_size(datatype, size); }
+int MPI_Type_vector(int count, int blocklength, int stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { return type_vector(MPI_COMBINER_VECTOR, count, blocklength, stride, oldtype, newtype, 0); }
+int MPI_Type_vector_c(MPI_Count count, MPI_Count blocklength, MPI_Count stride, MPI_Datatype oldtype, MPI_Datatype *newtype) { return type_vector(MPI_COMBINER_VECTOR, count, blocklength, stride, oldtype, newtype, 1); }
 
-int MPI_Unpack(const void *inbuf, int insize, int *position, void *outbuf, int outcount, MPI_Datatype datatype, MPI_Comm comm) { if(position){ int sz=outcount*get_type_size(datatype); void* dst=ACTUAL_BUF_PTR(outbuf,datatype); if(dst&&inbuf) safe_memcpy(dst,(const char*)inbuf+*position,sz); *position+=sz; } return MPI_SUCCESS; }
-int MPI_Unpack_c(const void *inbuf, MPI_Count insize, MPI_Count *position, void *outbuf, MPI_Count outcount, MPI_Datatype datatype, MPI_Comm comm) { if(position){ MPI_Count sz=outcount*get_type_size(datatype); void* dst=ACTUAL_BUF_PTR(outbuf,datatype); if(dst&&inbuf) safe_memcpy(dst,(const char*)inbuf+*position,sz); *position+=sz; } return MPI_SUCCESS; }
-int MPI_Unpack_external(const char datarep[], const void *inbuf, MPI_Aint insize, MPI_Aint *position, void *outbuf, int outcount, MPI_Datatype datatype) { return MPI_SUCCESS; }
-int MPI_Unpack_external_c(const char datarep[], const void *inbuf, MPI_Count insize, MPI_Count *position, void *outbuf, MPI_Count outcount, MPI_Datatype datatype) { return MPI_SUCCESS; }
+int MPI_Unpack(const void *inbuf, int insize, int *position, void *outbuf, int outcount, MPI_Datatype datatype, MPI_Comm comm) {
+    return pack_int(0, outbuf, outcount, datatype, (void *)(uintptr_t)inbuf, insize, position, comm);
+}
+int MPI_Unpack_c(const void *inbuf, MPI_Count insize, MPI_Count *position, void *outbuf, MPI_Count outcount, MPI_Datatype datatype, MPI_Comm comm) {
+    if (comm == MPI_COMM_NULL) return MPI_ERR_COMM;
+    return pack_impl(0, 0, outbuf, outcount, datatype, (void *)(uintptr_t)inbuf, insize, position);
+}
+int MPI_Unpack_external(const char datarep[], const void *inbuf, MPI_Aint insize, MPI_Aint *position, void *outbuf, int outcount, MPI_Datatype datatype) {
+    return pack_external_aint(0, datarep, outbuf, outcount, datatype, (void *)(uintptr_t)inbuf, insize, position);
+}
+int MPI_Unpack_external_c(const char datarep[], const void *inbuf, MPI_Count insize, MPI_Count *position, void *outbuf, MPI_Count outcount, MPI_Datatype datatype) {
+    if (!datarep || strcmp(datarep, "external32") != 0) return MPI_ERR_ARG;
+    return pack_impl(0, 1, outbuf, outcount, datatype, (void *)(uintptr_t)inbuf, insize, position);
+}
 int MPI_Unpublish_name(const char *service_name, MPI_Info info, const char *port_name) { return MPI_SUCCESS; }
 
 int MPI_Wait(MPI_Request *request, MPI_Status *status) {
@@ -3660,9 +4865,9 @@ int PMPI_T_source_get_num(int *num_sources) { return MPI_T_source_get_num(num_so
 int PMPI_T_source_get_timestamp(int source_index, MPI_Count *timestamp) { return MPI_T_source_get_timestamp(source_index, timestamp); }
 
 
-int MPI_Type_create_f90_complex(int p, int r, MPI_Datatype *newtype) { if(newtype) *newtype=MPI_COMPLEX; return MPI_SUCCESS; }
-int MPI_Type_create_f90_integer(int r, MPI_Datatype *newtype) { if(newtype) *newtype=MPI_INTEGER; return MPI_SUCCESS; }
-int MPI_Type_create_f90_real(int p, int r, MPI_Datatype *newtype) { if(newtype) *newtype=MPI_REAL; return MPI_SUCCESS; }
+int MPI_Type_create_f90_complex(int p, int r, MPI_Datatype *newtype) { return type_f90(MPI_COMBINER_F90_COMPLEX, p, r, newtype); }
+int MPI_Type_create_f90_integer(int r, MPI_Datatype *newtype) { return type_f90(MPI_COMBINER_F90_INTEGER, MPI_UNDEFINED, r, newtype); }
+int MPI_Type_create_f90_real(int p, int r, MPI_Datatype *newtype) { return type_f90(MPI_COMBINER_F90_REAL, p, r, newtype); }
 
 /* =========================================================================
  * Core Fortran Interceptors (Crucial for Linker Resolution)
