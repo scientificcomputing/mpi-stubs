@@ -158,7 +158,22 @@ jobs:
           export MPICC="$PWD/stub-install/bin/mpicc"
         fi
         "$py" -m pip install --no-cache-dir $isolation ./mpi4py-src
-        export PATH="$PWD/stub-install/bin:$PATH"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          # Since Python 3.8, Windows does not search PATH for the DLLs that an extension module
+          # needs. mpi4py's MPI module needs the stub's DLL, in stub-install/bin, which needs
+          # MinGW's runtime DLLs, in /mingw64/bin; the virtual environment's python.exe is in
+          # neither directory. A .pth file adds both to the DLL search path of every interpreter
+          # that the environment starts, the test runner's included.
+          "$py" - "$(cygpath -w "$PWD/stub-install/bin")" "$(cygpath -w /mingw64/bin)" <<'EOF'
+        import pathlib, sys, sysconfig
+        pth = pathlib.Path(sysconfig.get_paths()["purelib"]) / "mpi-stubs-dlls.pth"
+        pth.write_text("import os; " + "; ".join(f"os.add_dll_directory({d!r})" for d in sys.argv[1:]) + "\n")
+        print("wrote", pth, "for", sys.argv[1:])
+        EOF
+          # The DLLs that mpi4py's module and the stub import, for when one is still missing.
+          echo "DLLs of mpi4py.MPI:"; objdump -p "$(find venv -name 'MPI*.pyd' | head -n 1)" | grep "DLL Name" || true
+          echo "DLLs of the stub:"; objdump -p stub-install/bin/*.dll | grep "DLL Name" || true
+        fi
         "$py" -c "import mpi4py; from mpi4py import MPI; print('mpi4py', mpi4py.__version__, 'against', MPI.Get_library_version())"
 
     - name: Run the mpi4py test suite
@@ -167,8 +182,6 @@ jobs:
       env:
         MPI4PY_TEST_SPAWN: "0"
       run: |
-        # Windows finds the stub's DLL on PATH.
-        export PATH="$PWD/stub-install/bin:$PATH"
         launcher=""
         if [ "${{ matrix.mpiexec }}" = "true" ]; then
           launcher="--mpiexec $PWD/stub-install/bin/mpiexec"
