@@ -117,6 +117,15 @@ add_test(NAME RMA COMMAND test_rma)
 add_test(NAME RMA.stub COMMAND test_rma stub)
 set_tests_properties(RMA.stub PROPERTIES LABELS "stub")
 
+# Persistent collectives: every collective moves its data at each MPI_Start, with the
+# displacements of the v and w variants, and the request is inactive before a start and
+# after each completion. Portable: the test needs one process.
+# PersistentCollective.stub also checks the stub's answers to erroneous calls.
+mpi_stubs_add_test_executable(test_persistent_collective test_persistent_collective.c)
+add_test(NAME PersistentCollective COMMAND test_persistent_collective)
+add_test(NAME PersistentCollective.stub COMMAND test_persistent_collective stub)
+set_tests_properties(PersistentCollective.stub PROPERTIES LABELS "stub")
+
 # Error handling: the predefined error classes, the error classes, codes and strings a user
 # adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
 # sessions, and the process sets of a session. Portable: the test needs one process.
