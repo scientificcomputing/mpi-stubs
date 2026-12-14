@@ -3358,7 +3358,15 @@ int MPI_Comm_get_name(MPI_Comm comm, char *comm_name, int *resultlen) {
 }
 int MPI_Comm_get_parent(MPI_Comm *parent) { if(parent)*parent=MPI_COMM_NULL; return MPI_SUCCESS; }
 int MPI_Comm_group(MPI_Comm comm, MPI_Group *group) { CHECK_COMM(comm); if (!group) return MPI_ERR_ARG; *group = (MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
-int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *newcomm, MPI_Request *request) { int err=MPI_Comm_dup(comm,newcomm); if(request)*request=MPI_REQUEST_NULL; return err; }
+/* The duplicate exists when the call returns, and the request is already complete; it is
+ * still an active request, not MPI_REQUEST_NULL, which the caller completes with a wait or
+ * test (Section 7.4.2). */
+int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *newcomm, MPI_Request *request) {
+    if (!request) return MPI_ERR_ARG;
+    int err = MPI_Comm_dup(comm, newcomm);
+    if (err == MPI_SUCCESS) *request = (MPI_Request)(intptr_t)DUMMY_REQUEST_ID;
+    return err;
+}
 int MPI_Comm_idup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm, MPI_Request *request) { return MPI_Comm_idup(comm,newcomm,request); }
 int MPI_Comm_iflush_buffer(MPI_Comm comm, MPI_Request *request) { CHECK_COMM(comm); return buffer_iflush(request); }
 /* The new communicator has no parent, and starts with MPI_ERRORS_ARE_FATAL. */
