@@ -2680,6 +2680,65 @@ static int rma_request(int err, MPI_Request *request) {
     return err;
 }
 
+/* --- Buffers for buffered mode (MPI-5.0 Section 3.6) --- */
+/* Up to one buffer, or MPI_BUFFER_AUTOMATIC, can be attached to the process, to each
+ * communicator and to each session. The stub copies every message into its queue when it
+ * is sent, so a message never stays in an attached buffer: the flush functions return at
+ * once, and the buffered sends do not use the buffer. */
+enum buffer_scope { BUFFER_PROCESS, BUFFER_COMM, BUFFER_SESSION };
+struct attached_buffer { enum buffer_scope scope; intptr_t owner; void *addr; MPI_Count size; };
+static struct attached_buffer *attached = NULL;
+static int num_attached = 0, attached_cap = 0;
+
+static int buffer_find(enum buffer_scope scope, intptr_t owner) {
+    for (int i = 0; i < num_attached; i++)
+        if (attached[i].scope == scope && attached[i].owner == owner) return i;
+    return -1;
+}
+
+static int buffer_attach(enum buffer_scope scope, intptr_t owner, void *buffer, MPI_Count size) {
+    /* The size of MPI_BUFFER_AUTOMATIC is irrelevant. */
+    if (buffer != MPI_BUFFER_AUTOMATIC && size < 0) return MPI_ERR_ARG;
+    if (buffer_find(scope, owner) >= 0) return MPI_ERR_BUFFER;
+    if (grow_array((void **)&attached, &attached_cap, num_attached + 1, sizeof(*attached)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    attached[num_attached++] = (struct attached_buffer){ scope, owner, buffer, buffer == MPI_BUFFER_AUTOMATIC ? 0 : size };
+    return MPI_SUCCESS;
+}
+
+/* Detach the buffer and return its address and size; detaching when no buffer is attached
+ * gives MPI_ERR_BUFFER. */
+static int buffer_detach(enum buffer_scope scope, intptr_t owner, void *buffer_addr, MPI_Count *size) {
+    if (!buffer_addr) return MPI_ERR_ARG;
+    int i = buffer_find(scope, owner);
+    if (i < 0) return MPI_ERR_BUFFER;
+    *(void **)buffer_addr = attached[i].addr;
+    *size = attached[i].size;
+    attached[i] = attached[--num_attached];
+    return MPI_SUCCESS;
+}
+
+/* The int form of buffer_detach: a size an int cannot hold is MPI_UNDEFINED. */
+static int buffer_detach_int(enum buffer_scope scope, intptr_t owner, void *buffer_addr, int *size) {
+    if (!size) return MPI_ERR_ARG;
+    MPI_Count c = 0;
+    int err = buffer_detach(scope, owner, buffer_addr, &c);
+    if (err == MPI_SUCCESS) *size = c > INT_MAX ? MPI_UNDEFINED : (int)c;
+    return err;
+}
+
+/* A freed communicator or a finalized session keeps no buffer. */
+static void buffer_drop(enum buffer_scope scope, intptr_t owner) {
+    int i = buffer_find(scope, owner);
+    if (i >= 0) attached[i] = attached[--num_attached];
+}
+
+/* The flush functions: every message has left the buffer already. */
+static int buffer_iflush(MPI_Request *request) {
+    if (!request) return MPI_ERR_ARG;
+    *request = (MPI_Request)(intptr_t)DUMMY_REQUEST_ID;
+    return MPI_SUCCESS;
+}
+
 /* =========================================================================
  * Implementation of MPI_ Functions
  * ========================================================================= */
@@ -2766,12 +2825,12 @@ int MPI_Bsend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int des
 int MPI_Bsend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf, count, datatype, dest, tag, comm, request); }
 int MPI_Bsend_init_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init_c(buf, count, datatype, dest, tag, comm, request); }
 
-int MPI_Buffer_attach(void *buffer, int size) { return MPI_SUCCESS; }
-int MPI_Buffer_attach_c(void *buffer, MPI_Count size) { return MPI_SUCCESS; }
-int MPI_Buffer_detach(void *buffer_addr, int *size) { if(size)*size=0; return MPI_SUCCESS; }
-int MPI_Buffer_detach_c(void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
+int MPI_Buffer_attach(void *buffer, int size) { return buffer_attach(BUFFER_PROCESS, 0, buffer, size); }
+int MPI_Buffer_attach_c(void *buffer, MPI_Count size) { return buffer_attach(BUFFER_PROCESS, 0, buffer, size); }
+int MPI_Buffer_detach(void *buffer_addr, int *size) { return buffer_detach_int(BUFFER_PROCESS, 0, buffer_addr, size); }
+int MPI_Buffer_detach_c(void *buffer_addr, MPI_Count *size) { if (!size) return MPI_ERR_ARG; return buffer_detach(BUFFER_PROCESS, 0, buffer_addr, size); }
 int MPI_Buffer_flush(void) { return MPI_SUCCESS; }
-int MPI_Buffer_iflush(MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Buffer_iflush(MPI_Request *request) { return buffer_iflush(request); }
 /* Cancel a send or receive that has not matched. A cancelled request never matches. The
  * MPI_Wait or MPI_Test call that completes the request sets the cancelled flag in the
  * status. The function leaves matched, collective and persistent requests unchanged. */
@@ -2883,8 +2942,8 @@ int MPI_Comm_accept(const char *port_name, MPI_Info info, int root, MPI_Comm com
     *newcomm = comm_new(comm);
     return *newcomm == MPI_COMM_NULL ? MPI_ERR_INTERN : MPI_SUCCESS;
 }
-int MPI_Comm_attach_buffer(MPI_Comm comm, void *buffer, int size) { return MPI_SUCCESS; }
-int MPI_Comm_attach_buffer_c(MPI_Comm comm, void *buffer, MPI_Count size) { return MPI_SUCCESS; }
+int MPI_Comm_attach_buffer(MPI_Comm comm, void *buffer, int size) { CHECK_COMM(comm); return buffer_attach(BUFFER_COMM, (intptr_t)comm, buffer, size); }
+int MPI_Comm_attach_buffer_c(MPI_Comm comm, void *buffer, MPI_Count size) { CHECK_COMM(comm); return buffer_attach(BUFFER_COMM, (intptr_t)comm, buffer, size); }
 int MPI_Comm_call_errhandler(MPI_Comm comm, int errorcode) { CHECK_COMM(comm); return errhandler_call(OBJ_COMM, (intptr_t)comm, errorcode); }
 int MPI_Comm_compare(MPI_Comm comm1, MPI_Comm comm2, int *result) { CHECK_COMM(comm1); CHECK_COMM(comm2); if (!result) return MPI_ERR_ARG; *result = comm1 == comm2 ? MPI_IDENT : MPI_CONGRUENT; return MPI_SUCCESS; }
 int MPI_Comm_connect(const char *port_name, MPI_Info info, int root, MPI_Comm comm, MPI_Comm *newcomm) {
@@ -2927,8 +2986,8 @@ int MPI_Comm_delete_attr(MPI_Comm comm, int comm_keyval) {
     if (!keyval_lookup(OBJ_COMM, comm_keyval)) return MPI_ERR_KEYVAL;
     return attr_delete(OBJ_COMM, (intptr_t)comm, comm_keyval);
 }
-int MPI_Comm_detach_buffer(MPI_Comm comm, void *buffer_addr, int *size) { if(size)*size=0; return MPI_SUCCESS; }
-int MPI_Comm_detach_buffer_c(MPI_Comm comm, void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
+int MPI_Comm_detach_buffer(MPI_Comm comm, void *buffer_addr, int *size) { CHECK_COMM(comm); return buffer_detach_int(BUFFER_COMM, (intptr_t)comm, buffer_addr, size); }
+int MPI_Comm_detach_buffer_c(MPI_Comm comm, void *buffer_addr, MPI_Count *size) { CHECK_COMM(comm); if (!size) return MPI_ERR_ARG; return buffer_detach(BUFFER_COMM, (intptr_t)comm, buffer_addr, size); }
 int MPI_Comm_disconnect(MPI_Comm *comm) { return MPI_Comm_free(comm); }
 
 int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
@@ -2953,7 +3012,7 @@ int MPI_Comm_dup(MPI_Comm comm, MPI_Comm *newcomm) {
     return err;
 }
 int MPI_Comm_dup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm) { return MPI_Comm_dup(comm, newcomm); }
-int MPI_Comm_flush_buffer(MPI_Comm comm) { return MPI_SUCCESS; }
+int MPI_Comm_flush_buffer(MPI_Comm comm) { CHECK_COMM(comm); return MPI_SUCCESS; }
 /* MPI_COMM_NULL, a freed communicator, MPI_COMM_WORLD and MPI_COMM_SELF give
  * MPI_ERR_COMM. */
 int MPI_Comm_free(MPI_Comm *comm) {
@@ -2965,6 +3024,7 @@ int MPI_Comm_free(MPI_Comm *comm) {
     int err = attr_delete_all(OBJ_COMM, (intptr_t)*comm);
     if (err != MPI_SUCCESS) return err;
     if (c >= 0 && c < MAX_COMM_IDS) { comm_active[c] = 0; set_comm_topology(c, NULL); }
+    buffer_drop(BUFFER_COMM, (intptr_t)*comm);
     drop_object_name(OBJ_COMM, (intptr_t)*comm);
     errhandler_detach(OBJ_COMM, (intptr_t)*comm);
     *comm = MPI_COMM_NULL;
@@ -2999,7 +3059,7 @@ int MPI_Comm_get_parent(MPI_Comm *parent) { if(parent)*parent=MPI_COMM_NULL; ret
 int MPI_Comm_group(MPI_Comm comm, MPI_Group *group) { CHECK_COMM(comm); if (!group) return MPI_ERR_ARG; *group = (MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
 int MPI_Comm_idup(MPI_Comm comm, MPI_Comm *newcomm, MPI_Request *request) { int err=MPI_Comm_dup(comm,newcomm); if(request)*request=MPI_REQUEST_NULL; return err; }
 int MPI_Comm_idup_with_info(MPI_Comm comm, MPI_Info info, MPI_Comm *newcomm, MPI_Request *request) { return MPI_Comm_idup(comm,newcomm,request); }
-int MPI_Comm_iflush_buffer(MPI_Comm comm, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Comm_iflush_buffer(MPI_Comm comm, MPI_Request *request) { CHECK_COMM(comm); return buffer_iflush(request); }
 /* The new communicator has no parent, and starts with MPI_ERRORS_ARE_FATAL. */
 int MPI_Comm_join(int fd, MPI_Comm *intercomm) {
     if (!intercomm) return MPI_ERR_ARG;
@@ -4470,21 +4530,22 @@ int MPI_Sendrecv_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendty
 int MPI_Sendrecv_replace(void *buf, int count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_replace_c(buf, count, datatype, dest, sendtag, source, recvtag, comm, status); }
 int MPI_Sendrecv_replace_c(void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int sendtag, int source, int recvtag, MPI_Comm comm, MPI_Status *status) { return MPI_Sendrecv_c(buf, count, datatype, dest, sendtag, buf, count, datatype, source, recvtag, comm, status); }
 
-int MPI_Session_attach_buffer(MPI_Session session, void *buffer, int size) { return MPI_SUCCESS; }
-int MPI_Session_attach_buffer_c(MPI_Session session, void *buffer, MPI_Count size) { return MPI_SUCCESS; }
+int MPI_Session_attach_buffer(MPI_Session session, void *buffer, int size) { CHECK_SESSION(session); return buffer_attach(BUFFER_SESSION, (intptr_t)session, buffer, size); }
+int MPI_Session_attach_buffer_c(MPI_Session session, void *buffer, MPI_Count size) { CHECK_SESSION(session); return buffer_attach(BUFFER_SESSION, (intptr_t)session, buffer, size); }
 int MPI_Session_call_errhandler(MPI_Session session, int errorcode) { CHECK_SESSION(session); return errhandler_call(OBJ_SESSION, (intptr_t)session, errorcode); }
 int MPI_Session_create_errhandler(MPI_Session_errhandler_function *session_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_SESSION, (void (*)(void))session_errhandler_fn, errhandler); }
-int MPI_Session_detach_buffer(MPI_Session session, void *buffer_addr, int *size) { if(size)*size=0; return MPI_SUCCESS; }
-int MPI_Session_detach_buffer_c(MPI_Session session, void *buffer_addr, MPI_Count *size) { if(size)*size=0; return MPI_SUCCESS; }
+int MPI_Session_detach_buffer(MPI_Session session, void *buffer_addr, int *size) { CHECK_SESSION(session); return buffer_detach_int(BUFFER_SESSION, (intptr_t)session, buffer_addr, size); }
+int MPI_Session_detach_buffer_c(MPI_Session session, void *buffer_addr, MPI_Count *size) { CHECK_SESSION(session); if (!size) return MPI_ERR_ARG; return buffer_detach(BUFFER_SESSION, (intptr_t)session, buffer_addr, size); }
 int MPI_Session_finalize(MPI_Session *session) {
     if (!session) return MPI_ERR_ARG;
     CHECK_SESSION(*session);
     sessions_live[(intptr_t)*session - SESSION_OFFSET] = 0;
+    buffer_drop(BUFFER_SESSION, (intptr_t)*session);
     errhandler_detach(OBJ_SESSION, (intptr_t)*session);
     *session = MPI_SESSION_NULL;
     return MPI_SUCCESS;
 }
-int MPI_Session_flush_buffer(MPI_Session session) { return MPI_SUCCESS; }
+int MPI_Session_flush_buffer(MPI_Session session) { CHECK_SESSION(session); return MPI_SUCCESS; }
 int MPI_Session_get_errhandler(MPI_Session session, MPI_Errhandler *errhandler) { CHECK_SESSION(session); return errhandler_get(OBJ_SESSION, (intptr_t)session, errhandler); }
 int MPI_Session_get_info(MPI_Session session, MPI_Info *info_used) { CHECK_SESSION(session); return no_hints_in_use(info_used); }
 int MPI_Session_get_nth_pset(MPI_Session session, MPI_Info info, int n, int *pset_len, char *pset_name) {
@@ -4517,7 +4578,7 @@ int MPI_Session_get_pset_info(MPI_Session session, const char *pset_name, MPI_In
     const char *const values[] = {"1"};
     return info_new(info, 1, keys, values);
 }
-int MPI_Session_iflush_buffer(MPI_Session session, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Session_iflush_buffer(MPI_Session session, MPI_Request *request) { CHECK_SESSION(session); return buffer_iflush(request); }
 int MPI_Session_init(MPI_Info info, MPI_Errhandler errhandler, MPI_Session *session) {
     if (!session) return MPI_ERR_ARG;
     int err = errhandler_check(OBJ_SESSION, errhandler);
