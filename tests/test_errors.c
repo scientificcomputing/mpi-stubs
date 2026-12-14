@@ -6,7 +6,9 @@
  *
  * Every check holds for any MPI run with one process, except those run with the argument
  * "stub", which check the stub's answers to erroneous calls. With the argument "fatal", the
- * test calls MPI_ERRORS_ARE_FATAL, which must end the process. */
+ * test calls MPI_ERRORS_ARE_FATAL, which must end the process. With "fatal_user", it does so
+ * with a user error class, whose value is a multiple of 256 in the stub; the exit status
+ * must still not be 0. */
 #include <mpi.h>
 #include <stdio.h>
 #include <string.h>
@@ -323,6 +325,10 @@ static void test_sessions(void)
   CHECK(comm_errhandler(comm) == e);
   CHECK_MPI(MPI_Errhandler_free(&e));
   CHECK_MPI(MPI_Comm_free(&comm));
+  CHECK_MPI(MPI_Comm_create_from_group(MPI_GROUP_EMPTY, "test_errors", MPI_INFO_NULL, MPI_ERRORS_RETURN, &comm));
+  CHECK(comm == MPI_COMM_NULL);
+  CHECK_MPI(MPI_Intercomm_create_from_groups(group, 0, MPI_GROUP_EMPTY, 0, "test_errors", MPI_INFO_NULL, MPI_ERRORS_RETURN, &comm));
+  CHECK(comm == MPI_COMM_NULL);
   CHECK_MPI(MPI_Group_free(&group));
 
   CHECK_MPI(MPI_Session_finalize(&session));
@@ -376,8 +382,11 @@ static void test_stub(void)
   CHECK(MPI_Error_class(cls3, &cls) == MPI_ERR_ARG);
   CHECK(MPI_Error_string(cls3, s, &len) == MPI_ERR_ARG);
   CHECK(MPI_Error_class(-1, &cls) == MPI_ERR_ARG);
+  /* An MPI_T_ERR_* code has a string but no class of its own, and is not a class. */
   CHECK_MPI(MPI_Error_class(MPI_T_ERR_INVALID, &cls));
-  CHECK(cls == MPI_T_ERR_INVALID);
+  CHECK(cls == MPI_ERR_OTHER);
+  CHECK(strlen(error_string(MPI_T_ERR_INVALID)) > 0);
+  CHECK(error_class(MPI_Add_error_code(MPI_T_ERR_INVALID, &code)) == MPI_ERR_ARG);
 
   /* Null and freed handles. */
   int size;
@@ -394,6 +403,14 @@ static void test_stub(void)
   CHECK(error_class(MPI_Comm_rank(freed, &size)) == MPI_ERR_COMM);
   CHECK(error_class(MPI_Comm_dup(freed, &comm)) == MPI_ERR_COMM);
   CHECK(error_class(MPI_Comm_free(&freed)) == MPI_ERR_COMM);
+  CHECK(error_class(MPI_Comm_set_name(freed, "freed")) == MPI_ERR_COMM);
+  CHECK(error_class(MPI_Comm_set_attr(freed, MPI_TAG_UB, NULL)) == MPI_ERR_COMM);
+  CHECK(error_class(MPI_Send(NULL, 0, MPI_INT, 0, 0, freed)) == MPI_ERR_COMM);
+  int dims[1] = {1}, periods[1] = {0};
+  MPI_Comm cart;
+  CHECK(error_class(MPI_Cart_create(MPI_COMM_NULL, 1, dims, periods, 0, &cart)) == MPI_ERR_COMM);
+  CHECK(error_class(MPI_Cart_create(freed, 1, dims, periods, 0, &cart)) == MPI_ERR_COMM);
+  CHECK(error_class(MPI_Comm_connect("port", MPI_INFO_NULL, 0, MPI_COMM_NULL, &comm)) == MPI_ERR_COMM);
   /* One process can be both groups of an inter-communicator in the stub; the new
    * inter-communicator and its merge inherit the handler of the local communicator. */
   MPI_Errhandler e;
@@ -405,6 +422,18 @@ static void test_stub(void)
   CHECK(comm_errhandler(inter) == e);
   CHECK_MPI(MPI_Intercomm_merge(inter, 0, &merged));
   CHECK(comm_errhandler(merged) == e);
+  /* The stub's MPI_Comm_connect and MPI_Comm_accept return a communicator at once. */
+  MPI_Comm connected, accepted, joined;
+  CHECK_MPI(MPI_Comm_connect("port", MPI_INFO_NULL, 0, comm, &connected));
+  CHECK(comm_errhandler(connected) == e);
+  CHECK_MPI(MPI_Comm_accept("port", MPI_INFO_NULL, 0, comm, &accepted));
+  CHECK(comm_errhandler(accepted) == e);
+  CHECK_MPI(MPI_Comm_join(0, &joined));
+  CHECK(comm_errhandler(joined) == MPI_ERRORS_ARE_FATAL);
+  CHECK_MPI(MPI_Comm_disconnect(&joined));
+  CHECK_MPI(MPI_Comm_disconnect(&accepted));
+  CHECK_MPI(MPI_Comm_disconnect(&connected));
+  CHECK(connected == MPI_COMM_NULL);
   CHECK_MPI(MPI_Errhandler_free(&e));
   CHECK_MPI(MPI_Comm_free(&merged));
   CHECK_MPI(MPI_Comm_free(&inter));
@@ -414,6 +443,22 @@ static void test_stub(void)
   CHECK(error_class(MPI_Comm_compare(MPI_COMM_WORLD, MPI_COMM_NULL, &result)) == MPI_ERR_COMM);
   MPI_Win win = MPI_WIN_NULL;
   CHECK(error_class(MPI_Win_free(&win)) == MPI_ERR_WIN);
+  /* A freed window or a closed file takes no error handler. */
+  int base;
+  CHECK_MPI(MPI_Win_create(&base, sizeof(base), 1, MPI_INFO_NULL, MPI_COMM_WORLD, &win));
+  MPI_Win freed_win = win;
+  CHECK_MPI(MPI_Win_free(&win));
+  CHECK(error_class(MPI_Win_set_errhandler(freed_win, MPI_ERRORS_RETURN)) == MPI_ERR_WIN);
+  CHECK(error_class(MPI_Win_set_name(freed_win, "freed")) == MPI_ERR_WIN);
+  CHECK(error_class(MPI_Win_free(&freed_win)) == MPI_ERR_WIN);
+  MPI_File closed;
+  CHECK_MPI(MPI_File_open(MPI_COMM_WORLD, "test_errors_closed.tmp", MPI_MODE_CREATE | MPI_MODE_RDWR, MPI_INFO_NULL, &closed));
+  MPI_File closed_copy = closed;
+  CHECK_MPI(MPI_File_close(&closed));
+  MPI_File_delete("test_errors_closed.tmp", MPI_INFO_NULL);
+  CHECK(error_class(MPI_File_set_errhandler(closed_copy, MPI_ERRORS_RETURN)) == MPI_ERR_FILE);
+  CHECK(error_class(MPI_File_call_errhandler(closed_copy, MPI_ERR_IO)) == MPI_ERR_FILE);
+  CHECK(error_class(MPI_File_close(&closed_copy)) == MPI_ERR_FILE);
   MPI_File fh = MPI_FILE_NULL;
   CHECK(error_class(MPI_File_close(&fh)) == MPI_ERR_FILE);
   MPI_Group fgroup;
@@ -463,7 +508,15 @@ int main(int argc, char **argv)
 {
   int stub = argc > 1 && strcmp(argv[1], "stub") == 0;
   int fatal = argc > 1 && strcmp(argv[1], "fatal") == 0;
+  int fatal_user = argc > 1 && strcmp(argv[1], "fatal_user") == 0;
   CHECK_MPI(MPI_Init(&argc, &argv));
+  if (fatal_user) {
+    int cls;
+    CHECK_MPI(MPI_Add_error_class(&cls));
+    MPI_Comm_call_errhandler(MPI_COMM_WORLD, cls);
+    printf("test_errors: MPI_ERRORS_ARE_FATAL returned\n");
+    return 0;
+  }
   if (fatal) {
     /* MPI_COMM_WORLD starts with MPI_ERRORS_ARE_FATAL, which ends the process. */
     MPI_Comm_call_errhandler(MPI_COMM_WORLD, MPI_ERR_OTHER);
