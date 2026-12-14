@@ -38,7 +38,6 @@ static ssize_t pwrite(int fd, const void *buf, size_t count, MPI_Offset offset) 
  * ========================================================================= */
 #define HANDLE_OFFSET 4096
 
-static int next_op_id = HANDLE_OFFSET;
 static int next_group_id = HANDLE_OFFSET;
 
 /* --- Initialization state --- */
@@ -141,7 +140,6 @@ static void set_comm_topology(int cid, struct comm_topo *t) {
     comm_topos[cid] = t;
 }
 
-#define MAX_WINS 2048
 
 /* Mark a free communicator id as active and return it, or return -1 if every id is in use. */
 static int find_free_comm_id(void) {
@@ -977,20 +975,39 @@ static int session_valid(MPI_Session session) {
 }
 #define CHECK_SESSION(session) do { if (!session_valid(session)) return MPI_ERR_SESSION; } while (0)
 
-/* Windows: entry i is the window HANDLE_OFFSET + i, live from its creation to MPI_Win_free.
- * Window handles are not reused. */
-static unsigned char *wins_live = NULL;
+/* Windows (MPI-5.0 Chapter 12): entry i is the window HANDLE_OFFSET + i, from its creation
+ * to MPI_Win_free, and NULL after. Window handles are not reused. The window of the one
+ * process is the memory [base, base + size); a dynamic window is instead the memory
+ * attached to it, and target displacements are absolute addresses (Section 12.2.4). Each
+ * entry is allocated on its own, because MPI_Win_get_attr returns pointers to its fields. */
+struct win_region { char *base; MPI_Aint size; };
+struct win {
+    int flavor, model, disp_unit;
+    char *base;
+    MPI_Aint size;
+    void *owned;                   /* the memory of MPI_Win_allocate, freed with the window */
+    struct win_region *regions;    /* dynamic: the attached memory */
+    int nregions, regions_cap;
+};
+static struct win **wins = NULL;
 static int num_wins = 0, wins_cap = 0;
-static int win_valid(MPI_Win win) {
+static struct win *win_get(MPI_Win win) {
     intptr_t i = (intptr_t)win - HANDLE_OFFSET;
-    return i >= 0 && i < num_wins && wins_live[i];
+    return i >= 0 && i < num_wins ? wins[i] : NULL;
 }
-#define CHECK_WIN(win) do { if (!win_valid(win)) return MPI_ERR_WIN; } while (0)
-/* A new window, or MPI_WIN_NULL if memory runs out. */
-static MPI_Win win_new(void) {
-    if (grow_array((void **)&wins_live, &wins_cap, num_wins + 1, 1) != MPI_SUCCESS) return MPI_WIN_NULL;
-    wins_live[num_wins] = 1;
-    return (MPI_Win)(intptr_t)(HANDLE_OFFSET + num_wins++);
+#define CHECK_WIN(win) do { if (!win_get(win)) return MPI_ERR_WIN; } while (0)
+/* Make a window of the given flavor over [base, base + size). */
+static int win_new(int flavor, void *base, MPI_Aint size, MPI_Aint disp_unit, void *owned, MPI_Win *win) {
+    if (!win) return MPI_ERR_ARG;
+    if (size < 0) return MPI_ERR_SIZE;
+    if (disp_unit <= 0 || disp_unit > INT_MAX) return MPI_ERR_DISP;
+    struct win *w = (struct win *)calloc(1, sizeof(*w));
+    if (!w || grow_array((void **)&wins, &wins_cap, num_wins + 1, sizeof(*wins)) != MPI_SUCCESS) { free(w); return MPI_ERR_NO_MEM; }
+    /* One process sees its own memory directly: the unified model (Section 12.4). */
+    *w = (struct win){ flavor, MPI_WIN_UNIFIED, (int)disp_unit, (char *)base, size, owned, NULL, 0, 0 };
+    wins[num_wins] = w;
+    *win = (MPI_Win)(intptr_t)(HANDLE_OFFSET + num_wins++);
+    return MPI_SUCCESS;
 }
 
 /* The two process sets every implementation provides; both hold the one process. */
@@ -2087,6 +2104,319 @@ static int file_valid(MPI_File fh) {
 /* The error handler functions also take MPI_FILE_NULL, whose handler new files get. */
 #define CHECK_FILE_OR_NULL(fh) do { if ((fh) != MPI_FILE_NULL && !file_valid(fh)) return MPI_ERR_FILE; } while (0)
 
+/* --- Reduction operations --- */
+/* The operations a user makes with MPI_Op_create: entry i has the handle OP_OFFSET + i. A
+ * freed entry is reused. */
+#define OP_OFFSET HANDLE_OFFSET
+struct user_op { int live, commute; MPI_User_function *fn; MPI_User_function_c *fn_c; };
+static struct user_op *user_ops = NULL;
+static int num_user_ops = 0, user_ops_cap = 0;
+static struct user_op *user_op_get(MPI_Op op) {
+    intptr_t i = (intptr_t)op - OP_OFFSET;
+    return i >= 0 && i < num_user_ops && user_ops[i].live ? &user_ops[i] : NULL;
+}
+static int op_is_predefined(MPI_Op op) {
+    return op == MPI_SUM || op == MPI_MIN || op == MPI_MAX || op == MPI_PROD || op == MPI_BAND || op == MPI_BOR
+        || op == MPI_BXOR || op == MPI_LAND || op == MPI_LOR || op == MPI_LXOR || op == MPI_MINLOC
+        || op == MPI_MAXLOC || op == MPI_REPLACE || op == MPI_NO_OP;
+}
+
+/* The kinds of basic element a predefined operation computes with. The stub has no
+ * arithmetic for 2-byte and 16-byte reals, 16-byte integers, or the 4-byte and 32-byte
+ * Fortran complex types. */
+enum num_kind { NUM_NONE, NUM_BYTE, NUM_SINT, NUM_UINT, NUM_FLOAT, NUM_DOUBLE, NUM_LDOUBLE, NUM_CFLOAT, NUM_CDOUBLE, NUM_CLDOUBLE };
+static enum num_kind num_kind(const struct dtype *b) {
+    switch (b->ext) {
+    case EXT_BYTES: return NUM_BYTE;
+    case EXT_SIGNED: return b->size <= 8 ? NUM_SINT : NUM_NONE;
+    case EXT_UNSIGNED: return b->size <= 8 ? NUM_UINT : NUM_NONE;
+    case EXT_FLOAT:
+        if (b->parts == 1) return b->size == sizeof(float) ? NUM_FLOAT : b->size == sizeof(double) ? NUM_DOUBLE : NUM_NONE;
+        return b->size == 2 * sizeof(float) ? NUM_CFLOAT : b->size == 2 * sizeof(double) ? NUM_CDOUBLE : NUM_NONE;
+    case EXT_LONG_DOUBLE: return b->parts == 1 ? NUM_LDOUBLE : NUM_CLDOUBLE;
+    }
+    return NUM_NONE;
+}
+
+/* Whether op applies to elements of this kind (Section 6.9.2). C integers include the
+ * Fortran LOGICAL types and C bool here, which the stub stores as unsigned integers. */
+static int op_applies(MPI_Op op, enum num_kind k) {
+    int integer = k == NUM_SINT || k == NUM_UINT, real = k == NUM_FLOAT || k == NUM_DOUBLE || k == NUM_LDOUBLE;
+    int complex = k == NUM_CFLOAT || k == NUM_CDOUBLE || k == NUM_CLDOUBLE;
+    if (op == MPI_SUM || op == MPI_PROD) return integer || real || complex;
+    if (op == MPI_MAX || op == MPI_MIN) return integer || real;
+    if (op == MPI_LAND || op == MPI_LOR || op == MPI_LXOR) return integer;
+    if (op == MPI_BAND || op == MPI_BOR || op == MPI_BXOR) return integer || k == NUM_BYTE;
+    return 0;
+}
+
+static int64_t get_sint(const char *p, size_t n) {
+    switch (n) {
+    case 1: { int8_t v; memcpy(&v, p, 1); return v; }
+    case 2: { int16_t v; memcpy(&v, p, 2); return v; }
+    case 4: { int32_t v; memcpy(&v, p, 4); return v; }
+    default: { int64_t v; memcpy(&v, p, 8); return v; }
+    }
+}
+static uint64_t get_uint(const char *p, size_t n) {
+    switch (n) {
+    case 1: { uint8_t v; memcpy(&v, p, 1); return v; }
+    case 2: { uint16_t v; memcpy(&v, p, 2); return v; }
+    case 4: { uint32_t v; memcpy(&v, p, 4); return v; }
+    default: { uint64_t v; memcpy(&v, p, 8); return v; }
+    }
+}
+/* Store the low n bytes of v, which two's complement makes right for signed values too. */
+static void put_uint(char *p, size_t n, uint64_t v) {
+    switch (n) {
+    case 1: { uint8_t x = (uint8_t)v; memcpy(p, &x, 1); break; }
+    case 2: { uint16_t x = (uint16_t)v; memcpy(p, &x, 2); break; }
+    case 4: { uint32_t x = (uint32_t)v; memcpy(p, &x, 4); break; }
+    default: memcpy(p, &v, 8);
+    }
+}
+
+/* io = in op io for one integer element of n bytes. Sums and products wrap, computed in
+ * unsigned arithmetic because signed overflow is undefined in C. */
+static void op_integer(MPI_Op op, int is_signed, size_t n, const char *in, char *io) {
+    uint64_t a = is_signed ? (uint64_t)get_sint(in, n) : get_uint(in, n);
+    uint64_t b = is_signed ? (uint64_t)get_sint(io, n) : get_uint(io, n);
+    int less = is_signed ? (int64_t)a < (int64_t)b : a < b;
+    uint64_t r;
+    if (op == MPI_SUM) r = a + b;
+    else if (op == MPI_PROD) r = a * b;
+    else if (op == MPI_MAX) r = less ? b : a;
+    else if (op == MPI_MIN) r = less ? a : b;
+    else if (op == MPI_LAND) r = a && b;
+    else if (op == MPI_LOR) r = a || b;
+    else if (op == MPI_LXOR) r = !a != !b;
+    else if (op == MPI_BAND) r = a & b;
+    else if (op == MPI_BOR) r = a | b;
+    else r = a ^ b;
+    put_uint(io, n, r);
+}
+
+#define OP_REAL(T) do { \
+    T a, b; memcpy(&a, in, sizeof(T)); memcpy(&b, io, sizeof(T)); \
+    T r = op == MPI_SUM ? a + b : op == MPI_PROD ? a * b : op == MPI_MAX ? (a > b ? a : b) : (a < b ? a : b); \
+    memcpy(io, &r, sizeof(T)); \
+} while (0)
+#define OP_COMPLEX(T) do { \
+    T a[2], b[2], r[2]; memcpy(a, in, sizeof(a)); memcpy(b, io, sizeof(b)); \
+    if (op == MPI_SUM) { r[0] = a[0] + b[0]; r[1] = a[1] + b[1]; } \
+    else { r[0] = a[0] * b[0] - a[1] * b[1]; r[1] = a[0] * b[1] + a[1] * b[0]; } \
+    memcpy(io, r, sizeof(r)); \
+} while (0)
+
+/* io = in op io for one element; op_applies(op, num_kind(b)) holds. */
+static void op_element(MPI_Op op, const struct dtype *b, const char *in, char *io) {
+    switch (num_kind(b)) {
+    case NUM_BYTE: { unsigned char a = (unsigned char)*in, c = (unsigned char)*io;
+                     *io = (char)(op == MPI_BAND ? a & c : op == MPI_BOR ? a | c : a ^ c); break; }
+    case NUM_SINT: op_integer(op, 1, (size_t)b->size, in, io); break;
+    case NUM_UINT: op_integer(op, 0, (size_t)b->size, in, io); break;
+    case NUM_FLOAT: OP_REAL(float); break;
+    case NUM_DOUBLE: OP_REAL(double); break;
+    case NUM_LDOUBLE: OP_REAL(long double); break;
+    case NUM_CFLOAT: OP_COMPLEX(float); break;
+    case NUM_CDOUBLE: OP_COMPLEX(double); break;
+    case NUM_CLDOUBLE: OP_COMPLEX(long double); break;
+    case NUM_NONE: break;
+    }
+}
+
+/* Compare two values of one kind for MINLOC and MAXLOC: negative, zero or positive. */
+static int compare_values(const struct dtype *b, const char *x, const char *y) {
+    switch (num_kind(b)) {
+    case NUM_SINT: { int64_t a = get_sint(x, (size_t)b->size), c = get_sint(y, (size_t)b->size); return (a > c) - (a < c); }
+    case NUM_UINT: { uint64_t a = get_uint(x, (size_t)b->size), c = get_uint(y, (size_t)b->size); return (a > c) - (a < c); }
+    case NUM_FLOAT: { float a, c; memcpy(&a, x, sizeof a); memcpy(&c, y, sizeof c); return (a > c) - (a < c); }
+    case NUM_DOUBLE: { double a, c; memcpy(&a, x, sizeof a); memcpy(&c, y, sizeof c); return (a > c) - (a < c); }
+    case NUM_LDOUBLE: { long double a, c; memcpy(&a, x, sizeof a); memcpy(&c, y, sizeof c); return (a > c) - (a < c); }
+    default: return 0;
+    }
+}
+static int is_real_or_integer(enum num_kind k) { return k == NUM_SINT || k == NUM_UINT || k == NUM_FLOAT || k == NUM_DOUBLE || k == NUM_LDOUBLE; }
+
+/* The type signature of a buffer: its basic elements in type-map order, as maximal runs
+ * of elements of one basic type. */
+struct run { struct dtype *basic; MPI_Count bytes; };
+struct signature { struct walk w; struct run *runs; int n, cap; };
+static int record_run(struct walk *w, char *addr, MPI_Count bytes, struct dtype *basic) {
+    (void)addr;
+    struct signature *sg = (struct signature *)w;
+    if (sg->n > 0 && sg->runs[sg->n - 1].basic == basic) { sg->runs[sg->n - 1].bytes += bytes; return 0; }
+    if (grow_array((void **)&sg->runs, &sg->cap, sg->n + 1, sizeof(*sg->runs)) != MPI_SUCCESS) { w->err = MPI_ERR_NO_MEM; return 1; }
+    sg->runs[sg->n++] = (struct run){ basic, bytes };
+    return 0;
+}
+static int signature_of(struct dtype *t, MPI_Count count, struct signature *sg) {
+    memset(sg, 0, sizeof(*sg));
+    sg->w.fn = record_run;
+    sg->w.by_element = 1;
+    walk_copies(&sg->w, t, 0, count);
+    if (sg->w.err != MPI_SUCCESS) free(sg->runs);
+    return sg->w.err;
+}
+static int signatures_equal(const struct signature *a, const struct signature *b) {
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++)
+        if (a->runs[i].basic != b->runs[i].basic || a->runs[i].bytes != b->runs[i].bytes) return 0;
+    return 1;
+}
+
+/* Whether the predefined op applies to data with the signature sg. MINLOC and MAXLOC take
+ * the elements in (value, index) pairs. */
+static int op_check(MPI_Op op, const struct signature *sg) {
+    if (op == MPI_REPLACE || op == MPI_NO_OP) return MPI_SUCCESS;
+    int pairs = op == MPI_MINLOC || op == MPI_MAXLOC;
+    MPI_Count nelems = 0;
+    for (int i = 0; i < sg->n; i++) {
+        enum num_kind k = num_kind(sg->runs[i].basic);
+        if (k == NUM_NONE) return MPI_ERR_TYPE;
+        if (!pairs && !op_applies(op, k)) return MPI_ERR_OP;
+        if (pairs && !is_real_or_integer(k)) return MPI_ERR_OP;
+        nelems += sg->runs[i].bytes / sg->runs[i].basic->size;
+    }
+    return pairs && nelems % 2 ? MPI_ERR_OP : MPI_SUCCESS;
+}
+/* io = in op io, elementwise, for packed data with the signature sg; op_check holds. */
+static void op_packed(MPI_Op op, const struct signature *sg, const char *in, char *io) {
+    int pairs = op == MPI_MINLOC || op == MPI_MAXLOC;
+    MPI_Count pos = 0;
+    const struct dtype *value = NULL;
+    MPI_Count value_pos = 0;
+    for (int i = 0; i < sg->n; i++) {
+        const struct dtype *b = sg->runs[i].basic;
+        for (MPI_Count k = 0; k < sg->runs[i].bytes / b->size; k++, pos += b->size) {
+            if (!pairs) { op_element(op, b, in + pos, io + pos); continue; }
+            if (!value) { value = b; value_pos = pos; continue; }
+            /* The pair is the value at value_pos and the index at pos. */
+            int c = compare_values(value, in + value_pos, io + value_pos);
+            if (op == MPI_MAXLOC) c = -c;
+            if (c < 0) {
+                memcpy(io + value_pos, in + value_pos, (size_t)value->size);
+                memcpy(io + pos, in + pos, (size_t)b->size);
+            } else if (c == 0 && compare_values(b, in + pos, io + pos) < 0) {
+                memcpy(io + pos, in + pos, (size_t)b->size);
+            }
+            value = NULL;
+        }
+    }
+}
+
+/* tcount copies of ttype at target = origin op target, and the old target data into the
+ * result buffer if there is one, as MPI_Get_accumulate does (Section 12.3.4). The
+ * signatures of origin and target must match, and so must the size of the result. */
+static int accumulate_local(const void *origin, MPI_Count ocount, MPI_Datatype otype,
+                            void *result, MPI_Count rcount, MPI_Datatype rtype,
+                            void *target, MPI_Count tcount, MPI_Datatype ttype, MPI_Op op) {
+    struct dtype *t = type_get(ttype), *o = NULL, *r = NULL;
+    if (!t) return MPI_ERR_TYPE;
+    if (ocount < 0 || tcount < 0 || rcount < 0) return MPI_ERR_COUNT;
+    if (!op_is_predefined(op)) return MPI_ERR_OP;
+    MPI_Count bytes = tcount * t->size;
+    if (op != MPI_NO_OP) {
+        if (!(o = type_get(otype))) return MPI_ERR_TYPE;
+        if (ocount * o->size != bytes) return MPI_ERR_COUNT;
+    }
+    if (result) {
+        if (!(r = type_get(rtype))) return MPI_ERR_TYPE;
+        if (rcount * r->size != bytes) return MPI_ERR_COUNT;
+    }
+    if (bytes == 0) return MPI_SUCCESS;
+    struct signature ts, os;
+    int err = signature_of(t, tcount, &ts);
+    if (err != MPI_SUCCESS) return err;
+    if (o && (err = signature_of(o, ocount, &os)) == MPI_SUCCESS) {
+        if (!signatures_equal(&os, &ts)) err = MPI_ERR_TYPE;
+        free(os.runs);
+    }
+    char *in = NULL, *io = NULL;
+    if (err == MPI_SUCCESS && (!(in = (char *)malloc((size_t)bytes)) || !(io = (char *)malloc((size_t)bytes)))) err = MPI_ERR_NO_MEM;
+    if (err == MPI_SUCCESS) {
+        type_pack(target, tcount, t, io, bytes);
+        if (o) type_pack(origin, ocount, o, in, bytes);
+        /* Check the operation before anything is written. */
+        err = op_check(op, &ts);
+    }
+    if (err == MPI_SUCCESS) {
+        if (r) type_unpack(io, bytes, result, rcount, r);
+        if (op == MPI_REPLACE) type_unpack(in, bytes, target, tcount, t);
+        else if (op != MPI_NO_OP) { op_packed(op, &ts, in, io); type_unpack(io, bytes, target, tcount, t); }
+    }
+    free(in); free(io); free(ts.runs);
+    return err;
+}
+
+/* --- One-sided communication --- */
+/* Every operation acts on the window memory before it returns, so the synchronization
+ * calls (fence, post-start-complete-wait, lock and flush) only check the window, and the
+ * request of an MPI_R* operation is complete at once. */
+/* The address of tcount copies of ttype at target_disp in the window, after checking that
+ * they lie in the window (Section 12.3): in [base, base + size), or for a dynamic window
+ * in one attached region. *addr is NULL for MPI_PROC_NULL, whose operations do nothing. */
+static int rma_target(MPI_Win win, int target_rank, MPI_Aint target_disp, MPI_Count tcount, MPI_Datatype ttype, void **addr) {
+    struct win *w = win_get(win);
+    if (!w) return MPI_ERR_WIN;
+    *addr = NULL;
+    if (target_rank == MPI_PROC_NULL) return MPI_SUCCESS;
+    if (target_rank != 0) return MPI_ERR_RANK;
+    struct dtype *t = type_get(ttype);
+    if (!t) return MPI_ERR_TYPE;
+    if (tcount < 0) return MPI_ERR_COUNT;
+    intptr_t a = w->flavor == MPI_WIN_FLAVOR_DYNAMIC ? (intptr_t)target_disp
+                                                     : (intptr_t)w->base + target_disp * w->disp_unit;
+    if (tcount > 0 && t->size > 0) {
+        MPI_Aint ext = t->ub - t->lb;
+        intptr_t first = a + t->true_lb + (ext < 0 ? (MPI_Aint)(tcount - 1) * ext : 0);
+        intptr_t last = a + t->true_ub + (ext > 0 ? (MPI_Aint)(tcount - 1) * ext : 0);
+        int inside = 0;
+        if (w->flavor != MPI_WIN_FLAVOR_DYNAMIC)
+            inside = first >= (intptr_t)w->base && last <= (intptr_t)w->base + w->size;
+        for (int i = 0; i < w->nregions && !inside; i++)
+            inside = first >= (intptr_t)w->regions[i].base && last <= (intptr_t)w->regions[i].base + w->regions[i].size;
+        if (!inside) return MPI_ERR_RMA_RANGE;
+    }
+    *addr = (void *)a;
+    return MPI_SUCCESS;
+}
+static int rma_put(const void *origin, MPI_Count ocount, MPI_Datatype otype, int rank, MPI_Aint disp, MPI_Count tcount, MPI_Datatype ttype, MPI_Win win) {
+    void *target;
+    int err = rma_target(win, rank, disp, tcount, ttype, &target);
+    if (err != MPI_SUCCESS || !target) return err;
+    struct dtype *o = type_get(otype), *t = type_get(ttype);
+    if (!o) return MPI_ERR_TYPE;
+    if (ocount < 0) return MPI_ERR_COUNT;
+    /* The origin and target data must have the same size (Section 12.3.1). */
+    if (ocount * o->size != tcount * t->size) return MPI_ERR_COUNT;
+    return typed_copy(origin, ocount, otype, target, tcount, ttype);
+}
+static int rma_get(void *origin, MPI_Count ocount, MPI_Datatype otype, int rank, MPI_Aint disp, MPI_Count tcount, MPI_Datatype ttype, MPI_Win win) {
+    void *target;
+    int err = rma_target(win, rank, disp, tcount, ttype, &target);
+    if (err != MPI_SUCCESS || !target) return err;
+    struct dtype *o = type_get(otype), *t = type_get(ttype);
+    if (!o) return MPI_ERR_TYPE;
+    if (ocount < 0) return MPI_ERR_COUNT;
+    if (ocount * o->size != tcount * t->size) return MPI_ERR_COUNT;
+    return typed_copy(target, tcount, ttype, origin, ocount, otype);
+}
+/* MPI_Accumulate has no result buffer; MPI_Get_accumulate has one. */
+static int rma_accumulate(const void *origin, MPI_Count ocount, MPI_Datatype otype, void *result, MPI_Count rcount, MPI_Datatype rtype,
+                          int rank, MPI_Aint disp, MPI_Count tcount, MPI_Datatype ttype, MPI_Op op, MPI_Win win) {
+    void *target;
+    int err = rma_target(win, rank, disp, tcount, ttype, &target);
+    if (err != MPI_SUCCESS || !target) return err;
+    return accumulate_local(origin, ocount, otype, result, rcount, rtype, target, tcount, ttype, op);
+}
+/* The request of an RMA operation that the stub completes at once. */
+static int rma_request(int err, MPI_Request *request) {
+    if (!request) return MPI_ERR_ARG;
+    if (err == MPI_SUCCESS) *request = (MPI_Request)(intptr_t)DUMMY_REQUEST_ID;
+    return err;
+}
+
 /* =========================================================================
  * Implementation of MPI_ Functions
  * ========================================================================= */
@@ -2116,8 +2446,8 @@ int MPI_Abort(MPI_Comm comm, int errorcode) {
     return MPI_SUCCESS;
 }
 
-int MPI_Accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return rma_accumulate(origin_addr, origin_count, origin_datatype, NULL, 0, MPI_DATATYPE_NULL, target_rank, target_disp, target_count, target_datatype, op, win); }
+int MPI_Accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return rma_accumulate(origin_addr, origin_count, origin_datatype, NULL, 0, MPI_DATATYPE_NULL, target_rank, target_disp, target_count, target_datatype, op, win); }
 
 int MPI_Alloc_mem(MPI_Aint size, MPI_Info info, void *baseptr) { if(baseptr)*(void**)baseptr=malloc(size); return MPI_SUCCESS; }
 
@@ -2496,7 +2826,21 @@ int MPI_Comm_split_type(MPI_Comm comm, int split_type, int key, MPI_Info info, M
 }
 int MPI_Comm_test_inter(MPI_Comm comm, int *flag) { CHECK_COMM(comm); if (!flag) return MPI_ERR_ARG; *flag = 0; return MPI_SUCCESS; }
 
-int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Compare_and_swap(const void *origin_addr, const void *compare_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Win win) {
+    void *target;
+    int err = rma_target(win, target_rank, target_disp, 1, datatype, &target);
+    if (err != MPI_SUCCESS || !target) return err;
+    /* The datatype is one predefined element (Section 12.3.6). */
+    struct dtype *t = type_get(datatype);
+    if (t->layout != LAYOUT_BASIC) return MPI_ERR_TYPE;
+    size_t n = (size_t)t->size;
+    char old[64];
+    if (n > sizeof(old)) return MPI_ERR_TYPE;
+    memcpy(old, target, n);
+    if (memcmp(old, compare_addr, n) == 0) memmove(target, origin_addr, n);
+    memcpy(result_addr, old, n);
+    return MPI_SUCCESS;
+}
 /* Search for the most balanced way to write rest as a product of the m factors f[k..m-1],
  * each at most f[k-1], in non-increasing order. "Most balanced" means the smallest
  * difference between the largest and the smallest factor; among equally balanced splits,
@@ -2646,7 +2990,7 @@ int MPI_Exscan(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datat
 int MPI_Exscan_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return MPI_SUCCESS; }
 int MPI_Exscan_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Exscan_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
-int MPI_Fetch_and_op(const void *origin_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Fetch_and_op(const void *origin_addr, void *result_addr, MPI_Datatype datatype, int target_rank, MPI_Aint target_disp, MPI_Op op, MPI_Win win) { return rma_accumulate(origin_addr, 1, datatype, result_addr, 1, datatype, target_rank, target_disp, 1, datatype, op, win); }
 
 int MPI_File_call_errhandler(MPI_File fh, int errorcode) { CHECK_FILE_OR_NULL(fh); return errhandler_call(OBJ_FILE, (intptr_t)fh, errorcode); }
 int MPI_File_close(MPI_File *fh) {
@@ -2818,11 +3162,11 @@ int MPI_Gatherv(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void 
 int MPI_Gatherv_init(const void *sendbuf, int sendcount, MPI_Datatype sendtype, void *recvbuf, const int recvcounts[], const int displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Gatherv_init_c(const void *sendbuf, MPI_Count sendcount, MPI_Datatype sendtype, void *recvbuf, const MPI_Count recvcounts[], const MPI_Aint displs[], MPI_Datatype recvtype, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 
-int MPI_Get(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Get_accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, void *result_addr, int result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Get_accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, void *result_addr, MPI_Count result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Get(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return rma_get(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win); }
+int MPI_Get_accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, void *result_addr, int result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return rma_accumulate(origin_addr, origin_count, origin_datatype, result_addr, result_count, result_datatype, target_rank, target_disp, target_count, target_datatype, op, win); }
+int MPI_Get_accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, void *result_addr, MPI_Count result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win) { return rma_accumulate(origin_addr, origin_count, origin_datatype, result_addr, result_count, result_datatype, target_rank, target_disp, target_count, target_datatype, op, win); }
 int MPI_Get_address(const void *location, MPI_Aint *address) { if(address)*address=(MPI_Aint)location; return MPI_SUCCESS; }
-int MPI_Get_c(void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Get_c(void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return rma_get(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win); }
 
 int MPI_Get_count(const MPI_Status *status, MPI_Datatype datatype, int *count) {
     MPI_Count c = 0;
@@ -3471,13 +3815,33 @@ int MPI_Neighbor_alltoallw_init_c(const void *sendbuf, const MPI_Count sendcount
     return neighbor_persist(comm, &send, &recv, request);
 }
 
-int MPI_Op_commutative(MPI_Op op, int *commute) { if(commute)*commute=1; return MPI_SUCCESS; }
-int MPI_Op_create(MPI_User_function *user_fn, int commute, MPI_Op *op) { if(op)*op=(MPI_Op)(intptr_t)next_op_id++; return MPI_SUCCESS; }
-int MPI_Op_create_c(MPI_User_function_c *user_fn, int commute, MPI_Op *op) { if(op)*op=(MPI_Op)(intptr_t)next_op_id++; return MPI_SUCCESS; }
+int MPI_Op_commutative(MPI_Op op, int *commute) {
+    if (!commute) return MPI_ERR_ARG;
+    struct user_op *u = user_op_get(op);
+    if (!u && !op_is_predefined(op)) return MPI_ERR_OP;
+    *commute = u ? u->commute : 1;
+    return MPI_SUCCESS;
+}
+static int op_create(MPI_User_function *fn, MPI_User_function_c *fn_c, int commute, MPI_Op *op) {
+    if (!op || (!fn && !fn_c)) return MPI_ERR_ARG;
+    int i = 0;
+    while (i < num_user_ops && user_ops[i].live) i++;
+    if (i == num_user_ops) {
+        if (grow_array((void **)&user_ops, &user_ops_cap, num_user_ops + 1, sizeof(*user_ops)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+        num_user_ops++;
+    }
+    user_ops[i] = (struct user_op){ 1, commute != 0, fn, fn_c };
+    *op = (MPI_Op)(intptr_t)(OP_OFFSET + i);
+    return MPI_SUCCESS;
+}
+int MPI_Op_create(MPI_User_function *user_fn, int commute, MPI_Op *op) { return op_create(user_fn, NULL, commute, op); }
+int MPI_Op_create_c(MPI_User_function_c *user_fn, int commute, MPI_Op *op) { return op_create(NULL, user_fn, commute, op); }
 int MPI_Op_free(MPI_Op *op) {
     if (!op) return MPI_ERR_ARG;
     /* MPI_Op_free frees only user-defined operations (Section 6.9.5). */
-    if ((intptr_t)*op < HANDLE_OFFSET) return MPI_ERR_OP;
+    struct user_op *u = user_op_get(*op);
+    if (!u) return MPI_ERR_OP;
+    u->live = 0;
     *op = MPI_OP_NULL;
     return MPI_SUCCESS;
 }
@@ -3586,11 +3950,11 @@ int MPI_Probe(int source, int tag, MPI_Comm comm, MPI_Status *status) {
 int MPI_Psend_init(const void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Psend_init_c(const void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
 int MPI_Publish_name(const char *service_name, MPI_Info info, const char *port_name) { return MPI_SUCCESS; }
-int MPI_Put(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Put_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Put(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return rma_put(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win); }
+int MPI_Put_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return rma_put(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win); }
 int MPI_Query_thread(int *provided) { if(provided)*provided=MPI_STUB_THREAD_LEVEL; return MPI_SUCCESS; }
-int MPI_Raccumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Raccumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Raccumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_accumulate(origin_addr, origin_count, origin_datatype, NULL, 0, MPI_DATATYPE_NULL, target_rank, target_disp, target_count, target_datatype, op, win) : MPI_ERR_ARG, request); }
+int MPI_Raccumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_accumulate(origin_addr, origin_count, origin_datatype, NULL, 0, MPI_DATATYPE_NULL, target_rank, target_disp, target_count, target_datatype, op, win) : MPI_ERR_ARG, request); }
 
 int MPI_Recv(void *buf, int count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Status *status) { return MPI_Recv_c(buf, count, datatype, source, tag, comm, status); }
 int MPI_Recv_c(void *buf, MPI_Count count, MPI_Datatype datatype, int source, int tag, MPI_Comm comm, MPI_Status *status) {
@@ -3618,8 +3982,36 @@ int MPI_Reduce(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datat
 int MPI_Reduce_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm) { CHECK_ROOT(root); return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, count, datatype, recvbuf, count, datatype); }
 int MPI_Reduce_init(const void *sendbuf, void *recvbuf, int count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); P_REQ_ALLOC(id, request); if(r) { r->coll_type = 5; r->sendbuf = sendbuf; r->recvbuf = recvbuf; r->sendcount = count; r->sendtype = datatype; r->op = op; r->comm = comm; persist_hold(r, datatype, MPI_DATATYPE_NULL); } return MPI_SUCCESS; }
 int MPI_Reduce_init_c(const void *sendbuf, void *recvbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op, int root, MPI_Comm comm, MPI_Info info, MPI_Request *request) { CHECK_ROOT(root); if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
-int MPI_Reduce_local(const void *inbuf, void *inoutbuf, int count, MPI_Datatype datatype, MPI_Op op) { return MPI_SUCCESS; }
-int MPI_Reduce_local_c(const void *inbuf, void *inoutbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op) { return MPI_SUCCESS; }
+int MPI_Reduce_local(const void *inbuf, void *inoutbuf, int count, MPI_Datatype datatype, MPI_Op op) {
+    if (count < 0) return MPI_ERR_COUNT;
+    if (!type_get(datatype)) return MPI_ERR_TYPE;
+    struct user_op *u = user_op_get(op);
+    if (u) {
+        /* A user function gets the count in the form it was made for (Section 6.9.5). */
+        if (u->fn_c) { MPI_Count n = count; u->fn_c((void *)(uintptr_t)inbuf, inoutbuf, &n, &datatype); }
+        else if (count > INT_MAX) return MPI_ERR_VALUE_TOO_LARGE;
+        else { int n = (int)count; u->fn((void *)(uintptr_t)inbuf, inoutbuf, &n, &datatype); }
+        return MPI_SUCCESS;
+    }
+    /* MPI_REPLACE and MPI_NO_OP are only for one-sided accumulation. */
+    if (op == MPI_REPLACE || op == MPI_NO_OP) return MPI_ERR_OP;
+    return accumulate_local(inbuf, count, datatype, NULL, 0, MPI_DATATYPE_NULL, inoutbuf, count, datatype, op);
+}
+int MPI_Reduce_local_c(const void *inbuf, void *inoutbuf, MPI_Count count, MPI_Datatype datatype, MPI_Op op) {
+    if (count < 0) return MPI_ERR_COUNT;
+    if (!type_get(datatype)) return MPI_ERR_TYPE;
+    struct user_op *u = user_op_get(op);
+    if (u) {
+        /* A user function gets the count in the form it was made for (Section 6.9.5). */
+        if (u->fn_c) { MPI_Count n = count; u->fn_c((void *)(uintptr_t)inbuf, inoutbuf, &n, &datatype); }
+        else if (count > INT_MAX) return MPI_ERR_VALUE_TOO_LARGE;
+        else { int n = (int)count; u->fn((void *)(uintptr_t)inbuf, inoutbuf, &n, &datatype); }
+        return MPI_SUCCESS;
+    }
+    /* MPI_REPLACE and MPI_NO_OP are only for one-sided accumulation. */
+    if (op == MPI_REPLACE || op == MPI_NO_OP) return MPI_ERR_OP;
+    return accumulate_local(inbuf, count, datatype, NULL, 0, MPI_DATATYPE_NULL, inoutbuf, count, datatype, op);
+}
 int MPI_Reduce_scatter(const void *sendbuf, void *recvbuf, const int recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { if (is_in_place(sendbuf) || !recvcounts) return MPI_SUCCESS; return typed_copy(sendbuf, recvcounts[0], datatype, recvbuf, recvcounts[0], datatype); }
 int MPI_Reduce_scatter_c(const void *sendbuf, void *recvbuf, const MPI_Count recvcounts[], MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { if (is_in_place(sendbuf) || !recvcounts) return MPI_SUCCESS; return typed_copy(sendbuf, recvcounts[0], datatype, recvbuf, recvcounts[0], datatype); }
 int MPI_Reduce_scatter_block(const void *sendbuf, void *recvbuf, int recvcount, MPI_Datatype datatype, MPI_Op op, MPI_Comm comm) { return is_in_place(sendbuf) ? MPI_SUCCESS : typed_copy(sendbuf, recvcount, datatype, recvbuf, recvcount, datatype); }
@@ -3704,12 +4096,12 @@ int MPI_Request_get_status_some(int incount, const MPI_Request array_of_requests
     return MPI_SUCCESS;
 }
 
-int MPI_Rget(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Rget_accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, void *result_addr, int result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Rget_accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, void *result_addr, MPI_Count result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Rget_c(void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Rput(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
-int MPI_Rput_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_REQUEST_ID; return MPI_SUCCESS; }
+int MPI_Rget(void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_get(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win) : MPI_ERR_ARG, request); }
+int MPI_Rget_accumulate(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, void *result_addr, int result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_accumulate(origin_addr, origin_count, origin_datatype, result_addr, result_count, result_datatype, target_rank, target_disp, target_count, target_datatype, op, win) : MPI_ERR_ARG, request); }
+int MPI_Rget_accumulate_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, void *result_addr, MPI_Count result_count, MPI_Datatype result_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Op op, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_accumulate(origin_addr, origin_count, origin_datatype, result_addr, result_count, result_datatype, target_rank, target_disp, target_count, target_datatype, op, win) : MPI_ERR_ARG, request); }
+int MPI_Rget_c(void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_get(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win) : MPI_ERR_ARG, request); }
+int MPI_Rput(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_put(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win) : MPI_ERR_ARG, request); }
+int MPI_Rput_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win, MPI_Request *request) { return rma_request(request ? rma_put(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win) : MPI_ERR_ARG, request); }
 int MPI_Rsend(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send(buf,count,datatype,dest,tag,comm); }
 int MPI_Rsend_c(const void *buf, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm) { return MPI_Send_c(buf,count,datatype,dest,tag,comm); }
 int MPI_Rsend_init(const void *buf, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Request *request) { return MPI_Send_init(buf,count,datatype,dest,tag,comm,request); }
@@ -4609,22 +5001,38 @@ int MPI_T_source_get_timestamp(int source_index, MPI_Count *timestamp) { return 
 
 
 /* MPI Windows */
-static void* win_bases[MAX_WINS] = {NULL};
-int MPI_Win_allocate_c(MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) {
+/* MPI_Win_allocate and MPI_Win_allocate_shared: the window owns its memory. */
+static int win_allocate(int flavor, MPI_Aint size, MPI_Aint disp_unit, MPI_Comm comm, void *baseptr, MPI_Win *win) {
+    CHECK_COMM(comm);
     if (!win || !baseptr) return MPI_ERR_ARG;
-    if ((*win = win_new()) == MPI_WIN_NULL) return MPI_ERR_NO_MEM;
-    *(void **)baseptr = size > 0 ? calloc(1, (size_t)size) : NULL;
+    if (size < 0) return MPI_ERR_SIZE;
+    void *mem = size > 0 ? calloc(1, (size_t)size) : NULL;
+    if (size > 0 && !mem) return MPI_ERR_NO_MEM;
+    int err = win_new(flavor, mem, size, disp_unit, mem, win);
+    if (err != MPI_SUCCESS) { free(mem); return err; }
+    *(void **)baseptr = mem;
     return MPI_SUCCESS;
 }
+int MPI_Win_allocate_c(MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) {
+    return win_allocate(MPI_WIN_FLAVOR_ALLOCATE, size, disp_unit, comm, baseptr, win);
+}
 int MPI_Win_allocate(MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return MPI_Win_allocate_c(size, disp_unit, info, comm, baseptr, win); }
-int MPI_Win_allocate_shared_c(MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return MPI_Win_allocate_c(size, disp_unit, info, comm, baseptr, win); }
-int MPI_Win_allocate_shared(MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return MPI_Win_allocate_c(size, disp_unit, info, comm, baseptr, win); }
-int MPI_Win_attach(MPI_Win win, void *base, MPI_Aint size) { return MPI_SUCCESS; }
+int MPI_Win_allocate_shared_c(MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return win_allocate(MPI_WIN_FLAVOR_SHARED, size, disp_unit, comm, baseptr, win); }
+int MPI_Win_allocate_shared(MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, void *baseptr, MPI_Win *win) { return win_allocate(MPI_WIN_FLAVOR_SHARED, size, disp_unit, comm, baseptr, win); }
+int MPI_Win_attach(MPI_Win win, void *base, MPI_Aint size) {
+    struct win *w = win_get(win);
+    if (!w) return MPI_ERR_WIN;
+    if (w->flavor != MPI_WIN_FLAVOR_DYNAMIC) return MPI_ERR_RMA_FLAVOR;
+    if (size < 0) return MPI_ERR_SIZE;
+    if (grow_array((void **)&w->regions, &w->regions_cap, w->nregions + 1, sizeof(*w->regions)) != MPI_SUCCESS) return MPI_ERR_NO_MEM;
+    w->regions[w->nregions++] = (struct win_region){ (char *)base, size };
+    return MPI_SUCCESS;
+}
 int MPI_Win_call_errhandler(MPI_Win win, int errorcode) { CHECK_WIN(win); return errhandler_call(OBJ_WIN, (intptr_t)win, errorcode); }
-int MPI_Win_complete(MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_create_c(void *base, MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { if (!win) return MPI_ERR_ARG; *win = win_new(); return *win == MPI_WIN_NULL ? MPI_ERR_NO_MEM : MPI_SUCCESS; }
-int MPI_Win_create_dynamic(MPI_Info info, MPI_Comm comm, MPI_Win *win) { if (!win) return MPI_ERR_ARG; *win = win_new(); return *win == MPI_WIN_NULL ? MPI_ERR_NO_MEM : MPI_SUCCESS; }
-int MPI_Win_create(void *base, MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { if (!win) return MPI_ERR_ARG; *win = win_new(); return *win == MPI_WIN_NULL ? MPI_ERR_NO_MEM : MPI_SUCCESS; }
+int MPI_Win_complete(MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_create_c(void *base, MPI_Aint size, MPI_Aint disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { CHECK_COMM(comm); return win_new(MPI_WIN_FLAVOR_CREATE, base, size, disp_unit, NULL, win); }
+int MPI_Win_create_dynamic(MPI_Info info, MPI_Comm comm, MPI_Win *win) { CHECK_COMM(comm); return win_new(MPI_WIN_FLAVOR_DYNAMIC, NULL, 0, 1, NULL, win); }
+int MPI_Win_create(void *base, MPI_Aint size, int disp_unit, MPI_Info info, MPI_Comm comm, MPI_Win *win) { CHECK_COMM(comm); return win_new(MPI_WIN_FLAVOR_CREATE, base, size, disp_unit, NULL, win); }
 int MPI_Win_create_errhandler(MPI_Win_errhandler_function *win_errhandler_fn, MPI_Errhandler *errhandler) { return errhandler_create(OBJ_WIN, (void (*)(void))win_errhandler_fn, errhandler); }
 int MPI_Win_create_keyval(MPI_Win_copy_attr_function *win_copy_attr_fn, MPI_Win_delete_attr_function *win_delete_attr_fn, int *win_keyval, void *extra_state) {
     if (!win_keyval) return MPI_ERR_ARG;
@@ -4642,12 +5050,20 @@ int MPI_Win_delete_attr(MPI_Win win, int win_keyval) {
     if (!keyval_lookup(OBJ_WIN, win_keyval)) return MPI_ERR_KEYVAL;
     return attr_delete(OBJ_WIN, (intptr_t)win, win_keyval);
 }
-int MPI_Win_detach(MPI_Win win, const void *base) { return MPI_SUCCESS; }
-int MPI_Win_fence(int assert, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_flush_all(MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_flush_local_all(MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_flush_local(int rank, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_flush(int rank, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Win_detach(MPI_Win win, const void *base) {
+    struct win *w = win_get(win);
+    if (!w) return MPI_ERR_WIN;
+    if (w->flavor != MPI_WIN_FLAVOR_DYNAMIC) return MPI_ERR_RMA_FLAVOR;
+    /* base must be the start of a region attached and not yet detached (Section 12.2.4). */
+    for (int i = w->nregions - 1; i >= 0; i--)
+        if (w->regions[i].base == (const char *)base) { w->regions[i] = w->regions[--w->nregions]; return MPI_SUCCESS; }
+    return MPI_ERR_RMA_ATTACH;
+}
+int MPI_Win_fence(int assert, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_flush_all(MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_flush_local_all(MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_flush_local(int rank, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_flush(int rank, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
 int MPI_Win_free(MPI_Win *win) {
     if (!win) return MPI_ERR_ARG;
     CHECK_WIN(*win);
@@ -4656,46 +5072,80 @@ int MPI_Win_free(MPI_Win *win) {
     if (err != MPI_SUCCESS) return err;
     drop_object_name(OBJ_WIN, (intptr_t)*win);
     errhandler_detach(OBJ_WIN, (intptr_t)*win);
-    wins_live[(intptr_t)*win - HANDLE_OFFSET] = 0;
+    struct win *w = win_get(*win);
+    free(w->owned);
+    free(w->regions);
+    free(w);
+    wins[(intptr_t)*win - HANDLE_OFFSET] = NULL;
     *win = MPI_WIN_NULL;
     return MPI_SUCCESS;
 }
 int MPI_Win_free_keyval(int *win_keyval) { return keyval_free(OBJ_WIN, win_keyval); }
 int MPI_Win_get_attr(MPI_Win win, int win_keyval, void *attribute_val, int *flag) {
-    CHECK_WIN(win);
+    struct win *w = win_get(win);
+    if (!w) return MPI_ERR_WIN;
     if (!attribute_val || !flag) return MPI_ERR_ARG;
-    /* The stub does not store window state yet, so the predefined window attributes are
-     * not set. */
-    if (win_keyval >= MPI_WIN_BASE && win_keyval <= MPI_WIN_MODEL) { *flag = 0; return MPI_SUCCESS; }
+    /* The predefined window attributes (Section 12.2.6): MPI_WIN_BASE is the base address
+     * itself, the others are pointers to their values. */
+    void *value = win_keyval == MPI_WIN_BASE          ? (void *)w->base
+                : win_keyval == MPI_WIN_SIZE          ? (void *)&w->size
+                : win_keyval == MPI_WIN_DISP_UNIT     ? (void *)&w->disp_unit
+                : win_keyval == MPI_WIN_CREATE_FLAVOR ? (void *)&w->flavor
+                : win_keyval == MPI_WIN_MODEL         ? (void *)&w->model : NULL;
+    if (win_keyval >= MPI_WIN_BASE && win_keyval <= MPI_WIN_MODEL) { *(void **)attribute_val = value; *flag = 1; return MPI_SUCCESS; }
     return attr_get(OBJ_WIN, (intptr_t)win, win_keyval, attribute_val, flag);
 }
 int MPI_Win_get_errhandler(MPI_Win win, MPI_Errhandler *errhandler) { CHECK_WIN(win); return errhandler_get(OBJ_WIN, (intptr_t)win, errhandler); }
-int MPI_Win_get_group(MPI_Win win, MPI_Group *group) { if(group)*group=(MPI_Group)(intptr_t)next_group_id++; return MPI_SUCCESS; }
+int MPI_Win_get_group(MPI_Win win, MPI_Group *group) { CHECK_WIN(win); if (!group) return MPI_ERR_ARG; *group = group_of_size(1); return MPI_SUCCESS; }
 int MPI_Win_get_info(MPI_Win win, MPI_Info *info_used) { CHECK_WIN(win); return no_hints_in_use(info_used); }
 int MPI_Win_get_name(MPI_Win win, char *win_name, int *resultlen) {
     return get_object_name(OBJ_WIN, (intptr_t)win, win == MPI_WIN_NULL ? "MPI_WIN_NULL" : "", win_name, resultlen);
 }
-int MPI_Win_lock_all(int assert, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_lock(int lock_type, int rank, int assert, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_post(MPI_Group group, int assert, MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Win_lock_all(int assert, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_lock(int lock_type, int rank, int assert, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_post(MPI_Group group, int assert, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
 int MPI_Win_set_attr(MPI_Win win, int win_keyval, void *attribute_val) {
     CHECK_WIN(win);
     return attr_set(OBJ_WIN, (intptr_t)win, win_keyval, attribute_val);
 }
 int MPI_Win_set_errhandler(MPI_Win win, MPI_Errhandler errhandler) { CHECK_WIN(win); return errhandler_set(OBJ_WIN, (intptr_t)win, errhandler); }
-int MPI_Win_set_info(MPI_Win win, MPI_Info info) { return MPI_SUCCESS; }
+int MPI_Win_set_info(MPI_Win win, MPI_Info info) { CHECK_WIN(win); return MPI_SUCCESS; }
 int MPI_Win_set_name(MPI_Win win, const char *win_name) {
     CHECK_WIN(win);
     return set_object_name(OBJ_WIN, (intptr_t)win, win_name);
 }
-int MPI_Win_shared_query_c(MPI_Win win, int rank, MPI_Aint *size, MPI_Aint *disp_unit, void *baseptr) { if(size)*size=0; if(disp_unit)*disp_unit=1; if(baseptr)*(void**)baseptr=NULL; return MPI_SUCCESS; }
-int MPI_Win_shared_query(MPI_Win win, int rank, MPI_Aint *size, int *disp_unit, void *baseptr) { if(size)*size=0; if(disp_unit)*disp_unit=1; if(baseptr)*(void**)baseptr=NULL; return MPI_SUCCESS; }
-int MPI_Win_start(MPI_Group group, int assert, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_sync(MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_test(MPI_Win win, int *flag) { if(flag)*flag=1; return MPI_SUCCESS; }
-int MPI_Win_unlock_all(MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_unlock(int rank, MPI_Win win) { return MPI_SUCCESS; }
-int MPI_Win_wait(MPI_Win win) { return MPI_SUCCESS; }
+int MPI_Win_shared_query_c(MPI_Win win, int rank, MPI_Aint *size, MPI_Aint *disp_unit, void *baseptr) {
+    struct win *w = win_get(win);
+    if (!w) return MPI_ERR_WIN;
+    if (rank != 0 && rank != MPI_PROC_NULL) return MPI_ERR_RANK;
+    if (!size || !disp_unit || !baseptr) return MPI_ERR_ARG;
+    /* The one process reaches all window memory by load and store. A dynamic window has
+     * no memory of its own (Section 12.2.3). */
+    int dynamic = w->flavor == MPI_WIN_FLAVOR_DYNAMIC;
+    *size = dynamic ? 0 : w->size;
+    *disp_unit = w->disp_unit;
+    *(void **)baseptr = dynamic ? NULL : w->base;
+    return MPI_SUCCESS;
+}
+int MPI_Win_shared_query(MPI_Win win, int rank, MPI_Aint *size, int *disp_unit, void *baseptr) {
+    struct win *w = win_get(win);
+    if (!w) return MPI_ERR_WIN;
+    if (rank != 0 && rank != MPI_PROC_NULL) return MPI_ERR_RANK;
+    if (!size || !disp_unit || !baseptr) return MPI_ERR_ARG;
+    /* The one process reaches all window memory by load and store. A dynamic window has
+     * no memory of its own (Section 12.2.3). */
+    int dynamic = w->flavor == MPI_WIN_FLAVOR_DYNAMIC;
+    *size = dynamic ? 0 : w->size;
+    *disp_unit = w->disp_unit;
+    *(void **)baseptr = dynamic ? NULL : w->base;
+    return MPI_SUCCESS;
+}
+int MPI_Win_start(MPI_Group group, int assert, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_sync(MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_test(MPI_Win win, int *flag) { CHECK_WIN(win); if (!flag) return MPI_ERR_ARG; *flag = 1; return MPI_SUCCESS; }
+int MPI_Win_unlock_all(MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_unlock(int rank, MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
+int MPI_Win_wait(MPI_Win win) { CHECK_WIN(win); return MPI_SUCCESS; }
 
 
 MPI_Aint MPI_Aint_add(MPI_Aint base, MPI_Aint disp) { return base + disp; }

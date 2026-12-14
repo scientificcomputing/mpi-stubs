@@ -107,6 +107,16 @@ add_test(NAME Group COMMAND test_group)
 add_test(NAME Group.stub COMMAND test_group stub)
 set_tests_properties(Group.stub PROPERTIES LABELS "stub")
 
+# One-sided communication: window attributes of every flavor, put and get through datatypes
+# with gaps, the accumulate operations, fetch-and-op, compare-and-swap, request-based
+# operations, dynamic windows, and MPI_Reduce_local with predefined and user operations.
+# Portable: the test needs one process. RMA.stub also checks the stub's answers to erroneous
+# calls.
+mpi_stubs_add_test_executable(test_rma test_rma.c)
+add_test(NAME RMA COMMAND test_rma)
+add_test(NAME RMA.stub COMMAND test_rma stub)
+set_tests_properties(RMA.stub PROPERTIES LABELS "stub")
+
 # Error handling: the predefined error classes, the error classes, codes and strings a user
 # adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
 # sessions, and the process sets of a session. Portable: the test needs one process.
