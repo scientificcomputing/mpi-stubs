@@ -1,0 +1,37 @@
+# Reasons for which the mpi4py test suite may skip tests when it runs against the stub.
+#
+# tools/run_mpi4py.py --allowed-skips reads this file. A skip for a reason that is not listed here
+# counts as a failure, because mpi4py skips a whole test class when a feature probe fails, so a
+# regression in the stub can show up as new skips instead of failing tests. A new mpi4py release
+# may add reasons: check each new one before you add it here.
+#
+# One reason per line, exactly as mpi4py prints it after "skipped"; "#" starts a comment.
+
+# The stub runs one process, so tests that need several are skipped.
+mpi-world-size<2
+comm.size==1
+
+# The stub cannot start processes; the CI job sets MPI4PY_TEST_SPAWN=0.
+mpi-spawn
+
+# The stub provides MPI_THREAD_SINGLE only.
+mpi-thread_level
+
+# The stub has no fault-tolerance interface (ULFM) to revoke a communicator.
+mpi-comm_revoke
+
+# Tests that mpi4py's master branch skips for every MPI library: Fetch_and_op and Compare_and_swap
+# with MPI_PROC_NULL and no buffers. The stub passes both when the skip is removed.
+mpi-fao-proc_null
+mpi-cas-proc_null
+
+# Tests that need a newer Python than the one the job runs.
+py315
+
+# Optional Python packages that the CI job does not install.
+numpy
+numba
+cupy
+cffi
+dill
+yaml
