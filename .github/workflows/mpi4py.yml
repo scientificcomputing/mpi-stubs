@@ -139,7 +139,21 @@ jobs:
           # gives mpi4py the stub's headers and import library, with Windows paths.
           printf '[mpi]\ninclude_dirs = %s\nlibrary_dirs = %s\nlibraries = mpi\n' \
             "$(cygpath -w "$PWD/stub-install/include")" "$(cygpath -w "$PWD/stub-install/lib")" > mpi-stub.cfg
-          export MPI4PY_BUILD_MPICFG="$(cygpath -w "$PWD/mpi-stub.cfg")"
+          # "section,file": without the section, mpi4py splits "file:section" at the colon of the
+          # drive letter.
+          export MPI4PY_BUILD_MPICFG="mpi,$(cygpath -w "$PWD/mpi-stub.cfg")"
+          # mpi4py compares compiler.gcc_version with the string "4.4", which fails with current
+          # setuptools, where gcc_version is a Version. The branch only drops -mno-cygwin, which no
+          # GCC since 4.4 accepts, so it always applies to MSYS2's GCC. To be reported upstream;
+          # the step prints whether it still patches anything.
+          "$py" - <<'EOF'
+        import pathlib
+        path = pathlib.Path("mpi4py-src/conf/mpidistutils.py")
+        text = path.read_text()
+        old = 'if compiler.gcc_version >= "4.4":'
+        print("patching mpi4py's gcc_version check:", old in text)
+        path.write_text(text.replace(old, "if True:"))
+        EOF
         else
           export MPICC="$PWD/stub-install/bin/mpicc"
         fi
