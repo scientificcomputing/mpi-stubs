@@ -77,6 +77,18 @@ add_test(NAME InfoNames COMMAND test_info_names)
 mpi_stubs_add_test_executable(test_attributes test_attributes.c)
 add_test(NAME Attributes COMMAND test_attributes)
 
+# Point-to-point communication with itself: message order, probes and matched probes,
+# truncation, MPI_PROC_NULL, synchronous sends, cancellation, persistent requests and the
+# completion functions. Portable: the test needs one process and sets MPI_ERRORS_RETURN.
+mpi_stubs_add_test_executable(test_p2p test_p2p.c)
+add_test(NAME PointToPoint COMMAND test_p2p)
+
+# A blocking call that could never complete fails with MPI_ERR_OTHER.
+# Stub-specific: another MPI would block forever.
+mpi_stubs_add_test_executable(test_p2p_deadlock test_p2p_deadlock.c)
+add_test(NAME PointToPointDeadlock COMMAND test_p2p_deadlock)
+set_tests_properties(PointToPointDeadlock PROPERTIES LABELS "stub")
+
 # MPI_Comm_spawn and MPI_Comm_spawn_multiple fail with MPI_ERR_SPAWN.
 # Stub-specific: another MPI may start the processes.
 mpi_stubs_add_test_executable(test_spawn test_spawn.c)

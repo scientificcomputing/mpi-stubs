@@ -94,7 +94,7 @@ The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linu
 
 * **Communicators & Ranks**: All valid communicators map to a size of 1 and a rank of 0.
 
-* **Point-to-Point (P2P)**: `MPI_Send` and `MPI_Recv` act as direct memory copies (`memcpy`) between buffers since both source and destination are rank 0.
+* **Point-to-Point (P2P)**: A send copies its data into a message at once, and the send buffer can be reused when the call returns. Because a receive takes the oldest matching message, messages arrive in the order they were sent. `MPI_Probe`, `MPI_Mprobe` and their nonblocking forms, `MPI_Cancel`, synchronous sends, persistent sends and receives, and every wait and test function follow MPI-5.0 Chapter 3. A blocking call that could never complete, such as `MPI_Recv` without a matching message, returns `MPI_ERR_OTHER` where a real MPI would block forever. Derived datatypes with gaps are not yet supported, because data are copied as contiguous bytes.
 
 * **Collectives**: Operations like `MPI_Bcast`, `MPI_Allreduce`, and `MPI_Gather` execute locally, applying reductions or copies in-place. Non-blocking collectives (MPI-3) are supported and instantly resolve.
 
