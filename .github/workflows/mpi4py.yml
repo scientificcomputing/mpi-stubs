@@ -142,10 +142,10 @@ jobs:
           # "section,file": without the section, mpi4py splits "file:section" at the colon of the
           # drive letter.
           export MPI4PY_BUILD_MPICFG="mpi,$(cygpath -w "$PWD/mpi-stub.cfg")"
-          # mpi4py compares compiler.gcc_version with the string "4.4", which fails with current
-          # setuptools, where gcc_version is a Version. The branch only drops -mno-cygwin, which no
-          # GCC since 4.4 accepts, so it always applies to MSYS2's GCC. To be reported upstream;
-          # the step prints whether it still patches anything.
+          # mpi4py compares compiler.gcc_version with the string "4.4", which fails since setuptools
+          # 84, where gcc_version is a packaging Version. The branch only drops -mno-cygwin, which
+          # no GCC since 4.4 accepts, so it always applies to MSYS2's GCC. Until mpi4py changes the
+          # line, the step patches it, and prints whether it still found the line.
           "$py" - <<'EOF'
         import pathlib
         path = pathlib.Path("mpi4py-src/conf/mpidistutils.py")
