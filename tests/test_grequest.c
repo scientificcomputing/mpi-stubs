@@ -129,6 +129,24 @@ static void test_errors(void)
   CHECK_MPI(MPI_Grequest_complete(req));
   CHECK(error_class(MPI_Wait(&req, MPI_STATUS_IGNORE)) == MPI_ERR_TAG);
 
+  /* MPI_Request_get_status and its multiple forms return the error of the query. */
+  start(&st, &req);
+  st.query_err = MPI_ERR_BUFFER;
+  CHECK_MPI(MPI_Grequest_complete(req));
+  int flag = 0, index = -1, outcount = -1, indices[2];
+  CHECK(error_class(MPI_Request_get_status(req, &flag, MPI_STATUS_IGNORE)) == MPI_ERR_BUFFER);
+  CHECK(flag);
+  CHECK(error_class(MPI_Request_get_status_any(1, &req, &index, &flag, MPI_STATUS_IGNORE)) == MPI_ERR_BUFFER);
+  CHECK(flag && index == 0);
+  MPI_Status one[1];
+  CHECK(MPI_Request_get_status_all(1, &req, &flag, one) == MPI_ERR_IN_STATUS);
+  CHECK(flag && error_class(one[0].MPI_ERROR) == MPI_ERR_BUFFER);
+  CHECK(MPI_Request_get_status_some(1, &req, &outcount, indices, one) == MPI_ERR_IN_STATUS);
+  CHECK(outcount == 1 && indices[0] == 0 && error_class(one[0].MPI_ERROR) == MPI_ERR_BUFFER);
+  CHECK(req != MPI_REQUEST_NULL && strcmp(st.log, "qqqq") == 0);
+  st.query_err = MPI_SUCCESS;
+  CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+
   /* A multiple completion reports the error of each request in its status. */
   struct state a, b;
   MPI_Request reqs[2];
@@ -165,6 +183,54 @@ static void test_request_free(void)
   CHECK(req == MPI_REQUEST_NULL && strcmp(st.log, "f") == 0);
 }
 
+/* Callbacks may start generalized requests; enough of them that the stub's table moves. */
+#define NNESTED 100
+static MPI_Request nested[2 * NNESTED];
+static int nnested = 0;
+
+static int noop_query(void *extra, MPI_Status *status) { return MPI_SUCCESS; }
+static int noop_free(void *extra) { return MPI_SUCCESS; }
+static int noop_cancel(void *extra, int complete) { return MPI_SUCCESS; }
+
+static int start_many(void)
+{
+  for (int k = 0; k < NNESTED; k++)
+    if (MPI_Grequest_start(noop_query, noop_free, noop_cancel, NULL, &nested[nnested++]) != MPI_SUCCESS)
+      return MPI_ERR_OTHER;
+  return MPI_SUCCESS;
+}
+
+static int query_starting(void *extra, MPI_Status *status)
+{
+  log_call((struct state *)extra, 'q');
+  MPI_Status_set_tag(status, 9);
+  return start_many();
+}
+
+static int free_starting(void *extra)
+{
+  log_call((struct state *)extra, 'f');
+  return start_many();
+}
+
+static void test_nested(void)
+{
+  struct state st;
+  memset(&st, 0, sizeof(st));
+  MPI_Request req;
+  CHECK_MPI(MPI_Grequest_start(query_starting, free_starting, cancel_fn, &st, &req));
+  CHECK_MPI(MPI_Grequest_complete(req));
+  MPI_Status status;
+  CHECK_MPI(MPI_Wait(&req, &status));
+  CHECK(req == MPI_REQUEST_NULL && status.MPI_TAG == 9 && strcmp(st.log, "qf") == 0);
+  CHECK(nnested == 2 * NNESTED);
+  for (int k = 0; k < nnested; k++)
+  {
+    CHECK_MPI(MPI_Grequest_complete(nested[k]));
+    CHECK_MPI(MPI_Wait(&nested[k], MPI_STATUS_IGNORE));
+  }
+}
+
 /* The completion functions find the complete request among pending ones. */
 static void test_any(void)
 {
@@ -199,15 +265,37 @@ static void test_stub(void)
   /* The handle of a freed request is not valid any more. */
   CHECK(error_class(MPI_Grequest_complete(old)) == MPI_ERR_REQUEST);
   CHECK(error_class(MPI_Grequest_complete(MPI_REQUEST_NULL)) == MPI_ERR_REQUEST);
-  /* The stub reuses the entry of a released request, so its table does not grow. */
+  /* A stale handle stays invalid when a new request reuses the entry it named. */
+  for (int k = 0; k < 3; k++)
+  {
+    start(&st, &req);
+    CHECK(req != old);
+    CHECK(error_class(MPI_Grequest_complete(old)) == MPI_ERR_REQUEST);
+    int flag = 1;
+    CHECK_MPI(MPI_Test(&req, &flag, MPI_STATUS_IGNORE));
+    CHECK(!flag && st.nlog == 0);
+    CHECK_MPI(MPI_Grequest_complete(req));
+    CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+  }
+  /* Released entries are reused: more requests than the table holds can run one after
+   * another. */
+  for (int k = 0; k < 70000; k++)
+  {
+    CHECK_MPI(MPI_Grequest_start(NULL, NULL, NULL, NULL, &req));
+    CHECK_MPI(MPI_Grequest_complete(req));
+    CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
+  }
+  /* Only a persistent request can be started. */
   start(&st, &req);
-  CHECK(req == old);
+  CHECK(error_class(MPI_Start(&req)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Startall(1, &req)) == MPI_ERR_REQUEST);
   CHECK_MPI(MPI_Grequest_complete(req));
   CHECK_MPI(MPI_Wait(&req, MPI_STATUS_IGNORE));
   int v = 0;
   MPI_Request sreq;
   CHECK_MPI(MPI_Isend(&v, 1, MPI_INT, MPI_PROC_NULL, 0, MPI_COMM_WORLD, &sreq));
   CHECK(error_class(MPI_Grequest_complete(sreq)) == MPI_ERR_REQUEST);
+  CHECK(error_class(MPI_Start(&sreq)) == MPI_ERR_REQUEST);
   CHECK_MPI(MPI_Wait(&sreq, MPI_STATUS_IGNORE));
 
   /* Without callbacks, the status is empty. */
@@ -229,6 +317,7 @@ int main(int argc, char **argv)
   test_errors();
   test_request_free();
   test_any();
+  test_nested();
   if (stub)
     test_stub();
   CHECK_MPI(MPI_Finalize());
