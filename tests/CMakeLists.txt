@@ -126,6 +126,16 @@ add_test(NAME PersistentCollective COMMAND test_persistent_collective)
 add_test(NAME PersistentCollective.stub COMMAND test_persistent_collective stub)
 set_tests_properties(PersistentCollective.stub PROPERTIES LABELS "stub")
 
+# Partitioned communication: partitions arrive only when the send partitions they need are
+# ready, with different numbers of partitions on the two sides and with derived datatypes;
+# requests are reusable, and sends and receives match in the order of their initialization.
+# Portable: the test needs one process. Partitioned.stub also checks the stub's answers to
+# erroneous calls.
+mpi_stubs_add_test_executable(test_partitioned test_partitioned.c)
+add_test(NAME Partitioned COMMAND test_partitioned)
+add_test(NAME Partitioned.stub COMMAND test_partitioned stub)
+set_tests_properties(Partitioned.stub PROPERTIES LABELS "stub")
+
 # Error handling: the predefined error classes, the error classes, codes and strings a user
 # adds and removes, MPI_LASTUSEDCODE, error handlers on communicators, windows, files and
 # sessions, and the process sets of a session. Portable: the test needs one process.

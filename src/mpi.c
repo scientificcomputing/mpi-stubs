@@ -1682,9 +1682,6 @@ static int is_in_place(const void *buf) { return (buf == MPI_IN_PLACE || buf == 
 #define BUF_AT(buf, bytes) ((void *)((intptr_t)(buf) + (MPI_Aint)(bytes)))
 
 #define DUMMY_REQUEST_ID 999999
-/* The request of a persistent operation that the stub does not run yet. It stays valid
- * after it completes, until MPI_Request_free. */
-#define DUMMY_PERSISTENT_ID 999998
 #define MAX_PERSIST_REQ 2048
 #define PERSIST_ID_OFFSET 100000 
 
@@ -1709,14 +1706,21 @@ enum coll_kind {
     COLL_REDUCE, COLL_ALLREDUCE, COLL_REDUCE_SCATTER, COLL_REDUCE_SCATTER_BLOCK, COLL_SCAN, COLL_EXSCAN
 };
 
-/* A persistent request. coll_type 101 and 102 are a send and a receive, 7 a neighbourhood
- * collective, and 8 any other collective. */
+/* A persistent request. coll_type 101 and 102 are a send and a receive, 103 and 104 a
+ * partitioned send and receive, 7 a neighbourhood collective, and 8 any other collective. */
 typedef struct {
     int active; int coll_type; const void *sendbuf; void *recvbuf;
     MPI_Count sendcount; MPI_Count recvcount; MPI_Datatype sendtype; MPI_Datatype recvtype;
     MPI_Op op; int root; int tag; MPI_Comm comm;
     enum coll_kind kind; MPI_Aint sdispl, rdispl; /* coll_type 8 */
-    int started; /* coll_type 7 and 8: started, and not yet completed by a wait or test */
+    int started; /* coll_type 7, 8, 103 and 104: started, and not yet completed by a wait or test */
+    /* coll_type 103 and 104: */
+    int partitions;
+    unsigned long seq;    /* the order of the initialization calls, for matching */
+    int partner;          /* the slot of the matched request, or 0 */
+    unsigned char *marks; /* per partition: marked ready (send) or arrived (receive) */
+    char *packed;         /* send: the packed message */
+    int delivered;        /* send: the receive has taken every partition since MPI_Start */
     MPI_Request p2p_req;
     int synchronous; /* a persistent synchronous send */
     struct nbr_side nbr_send, nbr_recv; /* coll_type 7: a neighbourhood collective */
@@ -2084,9 +2088,142 @@ static void p2p_status(const struct p2p_req *r, MPI_Status *status) {
  * request that is not started, are inactive (MPI-5.0 Section 3.7.3). */
 enum req_state { REQ_INACTIVE, REQ_PENDING, REQ_DONE };
 
+/* --- Partitioned communication (MPI-5.0 Chapter 4) --- */
+/* A partitioned send (coll_type 103) and receive (104) match at initialization, by
+ * communicator and tag, in the order of their initialization calls (Section 4.2.1), and
+ * stay matched until one of them is freed. MPI_Pready packs its partition of the send
+ * buffer into the packed message of the send. A partition of the receive arrives, and is
+ * unpacked into the receive buffer, once both requests are started and every send partition
+ * that overlaps it in the packed message is ready; the two sides may have different numbers
+ * of partitions. A send completes when its receive has taken every partition, and a receive
+ * when every partition has arrived. */
+static unsigned long part_seq = 0;
+
+static MPI_Count part_bytes(const PersistReq *r) {
+    return (r->coll_type == 103 ? r->sendcount : r->recvcount) * r->held[0]->size;
+}
+
+static int part_all_marked(const PersistReq *r) {
+    for (int i = 0; i < r->partitions; i++) if (!r->marks[i]) return 0;
+    return 1;
+}
+
+/* The oldest unmatched partitioned request of the given kind that matches comm and tag, or 0. */
+static int part_find(int coll_type, MPI_Comm comm, int tag) {
+    int best = 0;
+    for (int i = 1; i < MAX_PERSIST_REQ; i++) {
+        const PersistReq *q = &persist_queue[i];
+        if (q->active && q->coll_type == coll_type && !q->partner && q->root != MPI_PROC_NULL
+            && q->comm == comm && q->tag == tag && (!best || q->seq < persist_queue[best].seq)) best = i;
+    }
+    return best;
+}
+
+/* Deliver the receive partitions of the matched receive of send s that are ready. */
+static void part_progress(PersistReq *s) {
+    if (!s->partner || !s->started || s->delivered) return;
+    PersistReq *rv = &persist_queue[s->partner];
+    /* A receive that has every partition belongs to an earlier start of the send. */
+    if (!rv->started || part_all_marked(rv)) return;
+    struct dtype *t = rv->held[0];
+    MPI_Count sb = part_bytes(s), rb = part_bytes(rv);
+    for (int j = 0; j < rv->partitions; j++) {
+        if (rv->marks[j]) continue;
+        int ready = 1;
+        if (rb == 0) ready = part_all_marked(s);
+        else for (MPI_Count k = j * rb / sb; k <= ((j + 1) * rb - 1) / sb && ready; k++) ready = s->marks[k];
+        if (!ready) continue;
+        type_unpack(s->packed + j * rb, rb, BUF_AT(rv->recvbuf, j * rv->recvcount * (t->ub - t->lb)), rv->recvcount, t);
+        rv->marks[j] = 1;
+    }
+    if (part_all_marked(rv)) s->delivered = 1;
+}
+
+static int part_init(int is_recv, const void *buf, int partitions, MPI_Count count, MPI_Datatype datatype,
+                     int peer, int tag, MPI_Comm comm, MPI_Request *request) {
+    if (!request) return MPI_ERR_REQUEST;
+    /* Wildcards are not allowed for the source and tag (Section 4.2.1). */
+    int err = p2p_check(comm, count, peer, tag, 0);
+    if (err != MPI_SUCCESS) return err;
+    if (partitions <= 0) return MPI_ERR_ARG;
+    struct dtype *t = type_get(datatype);
+    if (!t) return MPI_ERR_TYPE;
+    MPI_Count bytes = partitions * count * t->size;
+    int match = peer == MPI_PROC_NULL ? 0 : part_find(is_recv ? 103 : 104, comm, tag);
+    /* The send and receive buffers must have the same size. */
+    if (match && persist_queue[match].partitions * part_bytes(&persist_queue[match]) != bytes) return MPI_ERR_TRUNCATE;
+    unsigned char *marks = (unsigned char *)calloc((size_t)partitions, 1);
+    char *packed = is_recv ? NULL : (char *)malloc(bytes > 0 ? (size_t)bytes : 1);
+    if (!marks || (!is_recv && !packed)) { free(marks); free(packed); return MPI_ERR_NO_MEM; }
+    P_REQ_ALLOC(id, request);
+    if (!r) { free(marks); free(packed); return MPI_ERR_NO_MEM; }
+    r->coll_type = is_recv ? 104 : 103;
+    if (is_recv) { r->recvbuf = (void *)(uintptr_t)buf; r->recvcount = count; }
+    else { r->sendbuf = buf; r->sendcount = count; }
+    r->root = peer; r->tag = tag; r->comm = comm;
+    r->partitions = partitions; r->seq = ++part_seq; r->marks = marks; r->packed = packed; r->delivered = 0;
+    r->partner = match;
+    if (match) persist_queue[match].partner = id;
+    persist_hold(r, datatype, MPI_DATATYPE_NULL);
+    return MPI_SUCCESS;
+}
+
+static int part_start(PersistReq *r) {
+    r->started = 1;
+    memset(r->marks, 0, (size_t)r->partitions);
+    if (r->coll_type == 103) { r->delivered = 0; return MPI_SUCCESS; }
+    /* Nothing arrives from MPI_PROC_NULL, so every partition is complete. */
+    if (r->root == MPI_PROC_NULL) memset(r->marks, 1, (size_t)r->partitions);
+    else if (r->partner) part_progress(&persist_queue[r->partner]);
+    return MPI_SUCCESS;
+}
+
+static enum req_state part_state(const PersistReq *r) {
+    if (!r->started) return REQ_INACTIVE;
+    if (r->coll_type == 104 || r->root == MPI_PROC_NULL) return part_all_marked(r) ? REQ_DONE : REQ_PENDING;
+    return r->delivered ? REQ_DONE : REQ_PENDING;
+}
+
+static void part_status(const PersistReq *r, MPI_Status *status) {
+    if (r->coll_type == 103) set_status(status, 0, r->tag, 0, 0);
+    else if (r->root == MPI_PROC_NULL) set_status(status, MPI_PROC_NULL, MPI_ANY_TAG, 0, 0);
+    else set_status(status, 0, r->tag, r->partitions * part_bytes(r), 0);
+}
+
+/* Mark n partitions of a partitioned send ready: list[k], or low + k without a list. The
+ * call checks every partition before it marks any. */
+static int part_ready(MPI_Request request, int n, const int *list, int low) {
+    int rid = (int)(intptr_t)request;
+    if (rid < PERSIST_ID_OFFSET || rid >= PERSIST_ID_OFFSET + MAX_PERSIST_REQ) return MPI_ERR_REQUEST;
+    PersistReq *r = &persist_queue[rid - PERSIST_ID_OFFSET];
+    if (!r->active || r->coll_type != 103 || !r->started) return MPI_ERR_REQUEST;
+    if (n < 0) return MPI_ERR_ARG;
+    /* A partition out of range, or marked twice, is erroneous (Section 4.2.1). Mark the
+     * partitions 2 while checking, to find one named twice in the list. */
+    int k, err = MPI_SUCCESS;
+    for (k = 0; k < n; k++) {
+        int i = list ? list[k] : low + k;
+        if (i < 0 || i >= r->partitions || r->marks[i]) { err = MPI_ERR_ARG; break; }
+        r->marks[i] = 2;
+    }
+    if (err != MPI_SUCCESS) {
+        for (int m = 0; m < k; m++) r->marks[list ? list[m] : low + m] = 0;
+        return err;
+    }
+    MPI_Count sb = part_bytes(r);
+    struct dtype *t = r->held[0];
+    for (k = 0; k < n; k++) {
+        int i = list ? list[k] : low + k;
+        type_pack(BUF_AT(r->sendbuf, i * r->sendcount * (t->ub - t->lb)), r->sendcount, t, r->packed + i * sb, sb);
+        r->marks[i] = 1;
+    }
+    part_progress(r);
+    return MPI_SUCCESS;
+}
+
 static int is_persistent(MPI_Request request) {
     int rid = (int)(intptr_t)request;
-    return (rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ) || rid == DUMMY_PERSISTENT_ID;
+    return rid >= PERSIST_ID_OFFSET && rid < PERSIST_ID_OFFSET + MAX_PERSIST_REQ;
 }
 
 /* The entry of a persistent request in persist_queue, or NULL. */
@@ -2110,6 +2247,7 @@ static enum req_state request_state(MPI_Request request) {
     /* A persistent send or receive without a request is not started. A persistent
      * collective runs at MPI_Start, so it is complete once started (Section 6.13). */
     if (pr && (pr->coll_type == 101 || pr->coll_type == 102)) return REQ_INACTIVE;
+    if (pr && (pr->coll_type == 103 || pr->coll_type == 104)) return part_state(pr);
     if (pr) return pr->started ? REQ_DONE : REQ_INACTIVE;
     return REQ_DONE;
 }
@@ -2126,7 +2264,9 @@ static int request_result(MPI_Request *request, MPI_Status *status, int finish) 
         err = r->error;
         if (finish) p2p_release(i);
     } else {
-        set_empty_status(status);
+        PersistReq *pr = persist_of(*request);
+        if (pr && (pr->coll_type == 103 || pr->coll_type == 104)) part_status(pr, status);
+        else set_empty_status(status);
     }
     if (!finish) return err;
     if (is_persistent(*request)) {
@@ -3994,20 +4134,29 @@ int MPI_Pack_size_c(MPI_Count incount, MPI_Datatype datatype, MPI_Comm comm, MPI
     return pack_size_impl(0, incount, datatype, size);
 }
 
-int MPI_Parrived(MPI_Request request, int partition, int *flag) { if(flag)*flag=1; return MPI_SUCCESS; }
+int MPI_Parrived(MPI_Request request, int partition, int *flag) {
+    if (!flag) return MPI_ERR_ARG;
+    /* A null or inactive request gives true (Section 4.2.2). */
+    if (request == MPI_REQUEST_NULL) { *flag = 1; return MPI_SUCCESS; }
+    PersistReq *r = persist_of(request);
+    if (!r || !r->active || r->coll_type != 104) return MPI_ERR_REQUEST;
+    if (partition < 0 || partition >= r->partitions) return MPI_ERR_ARG;
+    *flag = !r->started || r->marks[partition];
+    return MPI_SUCCESS;
+}
 int MPI_Pcontrol(const int level, ...) { return MPI_SUCCESS; }
-int MPI_Pready(int partition, MPI_Request request) { return MPI_SUCCESS; }
-int MPI_Pready_list(int length, const int array_of_partitions[], MPI_Request request) { return MPI_SUCCESS; }
-int MPI_Pready_range(int partition_low, int partition_high, MPI_Request request) { return MPI_SUCCESS; }
-int MPI_Precv_init(void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
-int MPI_Precv_init_c(void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Pready(int partition, MPI_Request request) { return part_ready(request, 1, NULL, partition); }
+int MPI_Pready_list(int length, const int array_of_partitions[], MPI_Request request) { if (length > 0 && !array_of_partitions) return MPI_ERR_ARG; return part_ready(request, length, array_of_partitions, 0); }
+int MPI_Pready_range(int partition_low, int partition_high, MPI_Request request) { return part_ready(request, partition_high >= partition_low ? partition_high - partition_low + 1 : 0, NULL, partition_low); }
+int MPI_Precv_init(void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return part_init(1, buf, partitions, count, datatype, dest, tag, comm, request); }
+int MPI_Precv_init_c(void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return part_init(1, buf, partitions, count, datatype, dest, tag, comm, request); }
 int MPI_Probe(int source, int tag, MPI_Comm comm, MPI_Status *status) {
     int flag = 0;
     int err = MPI_Iprobe(source, tag, comm, &flag, status);
     return err != MPI_SUCCESS ? err : flag ? MPI_SUCCESS : ERR_DEADLOCK;
 }
-int MPI_Psend_init(const void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
-int MPI_Psend_init_c(const void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { if(request)*request=(MPI_Request)(intptr_t)DUMMY_PERSISTENT_ID; return MPI_SUCCESS; }
+int MPI_Psend_init(const void *buf, int partitions, int count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return part_init(0, buf, partitions, count, datatype, dest, tag, comm, request); }
+int MPI_Psend_init_c(const void *buf, int partitions, MPI_Count count, MPI_Datatype datatype, int dest, int tag, MPI_Comm comm, MPI_Info info, MPI_Request *request) { return part_init(0, buf, partitions, count, datatype, dest, tag, comm, request); }
 int MPI_Publish_name(const char *service_name, MPI_Info info, const char *port_name) { return MPI_SUCCESS; }
 int MPI_Put(const void *origin_addr, int origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, int target_count, MPI_Datatype target_datatype, MPI_Win win) { return rma_put(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win); }
 int MPI_Put_c(const void *origin_addr, MPI_Count origin_count, MPI_Datatype origin_datatype, int target_rank, MPI_Aint target_disp, MPI_Count target_count, MPI_Datatype target_datatype, MPI_Win win) { return rma_put(origin_addr, origin_count, origin_datatype, target_rank, target_disp, target_count, target_datatype, win); }
@@ -4087,6 +4236,14 @@ int MPI_Request_free(MPI_Request *request) {
     PersistReq *pr = persist_of(*request);
     if (pr) {
         if ((pr->coll_type == 101 || pr->coll_type == 102) && pr->p2p_req != MPI_REQUEST_NULL) MPI_Request_free(&pr->p2p_req);
+        if (pr->coll_type == 103 || pr->coll_type == 104) {
+            /* Freeing an active partitioned request is erroneous (Section 4.2.1). */
+            if (pr->started) return MPI_ERR_REQUEST;
+            if (pr->partner) persist_queue[pr->partner].partner = 0;
+            pr->partner = 0;
+            free(pr->marks); free(pr->packed);
+            pr->marks = NULL; pr->packed = NULL;
+        }
         type_release(pr->held[0]);
         type_release(pr->held[1]);
         pr->held[0] = pr->held[1] = NULL;
@@ -4299,6 +4456,7 @@ int MPI_Start(MPI_Request *request) {
             switch(r->coll_type) {
                 case 7: err = neighbor_exchange(r->comm, &r->nbr_send, &r->nbr_recv); r->started = err == MPI_SUCCESS; break;
                 case 8: err = coll_run(r); r->started = err == MPI_SUCCESS; break;
+                case 103: case 104: err = part_start(r); break;
                 case 101: err = p2p_send(r->sendbuf, r->sendcount, r->sendtype, r->root, r->tag, r->comm, r->synchronous, &r->p2p_req); break;
                 case 102: err = p2p_recv(r->recvbuf, r->recvcount, r->recvtype, r->root, r->tag, r->comm, &r->p2p_req); break;
             }
