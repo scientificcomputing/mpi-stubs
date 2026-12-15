@@ -78,17 +78,23 @@ ctest --test-dir build --output-on-failure
 [mpi4py](https://github.com/mpi4py/mpi4py)'s test suite checks a large part of the MPI standard from Python. The script [`tools/run_mpi4py.py`](tools/run_mpi4py.py) runs it against the stub. It runs each test module in its own process, so a crash or a hang in one module does not stop the others. It needs an mpi4py source tree, for its tests, and mpi4py built against the stub:
 
 ```bash
-python -m pip download --no-deps --no-binary mpi4py mpi4py==4.1.2
-tar xf mpi4py-4.1.2.tar.gz
-MPICC=<prefix>/bin/mpicc python -m pip install --no-cache-dir --no-binary mpi4py mpi4py-4.1.2.tar.gz
-MPI4PY_TEST_SPAWN=0 python tools/run_mpi4py.py mpi4py-4.1.2 --out mpi4py-results
+rm -rf sdist mpi4py-src   # start clean, so that only the newest release is unpacked
+python -m pip download --no-deps --no-binary mpi4py --dest sdist mpi4py
+mkdir mpi4py-src && tar xf sdist/mpi4py-*.tar.gz -C mpi4py-src --strip-components=1
+MPICC=<prefix>/bin/mpicc python -m pip install --no-cache-dir ./mpi4py-src
+MPI4PY_TEST_SPAWN=0 python tools/run_mpi4py.py mpi4py-src --out mpi4py-results \
+  --allowed-skips tools/mpi4py-allowed-skips.txt
 ```
+
+With `MPI4PY_BUILD_MPIABI=1` set during the `pip install`, mpi4py is built for the MPI-5 standard ABI and finds the stub at run time; the suite passes in this mode too.
 
 `MPI4PY_TEST_SPAWN=0` is mpi4py's own switch for an MPI that cannot start processes. With it, mpi4py skips the tests that call `MPI_Comm_spawn`, which fails with `MPI_ERR_SPAWN` in the stub. Without it, the process-pool tests in `test_util_pool` wait forever for workers that never start, until the script stops them after `--timeout` seconds.
 
-The script prints one line per module and writes a log for each module and `summary.json` to the `--out` directory. With `--markdown FILE`, it also writes the results as a Markdown table. It exits with status 0 only when every module passes. Use `--select` to run only some modules, for example `--select 'cco|p2p'`.
+The script prints one line per module and writes a log for each module and `summary.json` to the `--out` directory. With `--markdown FILE`, it also writes the results as a Markdown table. Use `--select` to run only some modules, for example `--select 'cco|p2p'`, and `--mpiexec EXE` to run each module through `EXE -n 1`.
 
-The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite on Linux for every pull request and every push to `main`. It reports the results in the job summary and in a warning on the run, and uploads the logs. The job passes even when tests fail, so it never blocks a merge.
+mpi4py skips a whole test class when a feature probe fails, so a regression in the stub can turn tests into skips instead of failures. With `--allowed-skips FILE`, a test skipped for a reason that [`tools/mpi4py-allowed-skips.txt`](tools/mpi4py-allowed-skips.txt) does not list counts as a failure; the file explains each reason it lists. The script also checks that the skips it finds add up to unittest's own count, so that no skip escapes the check. With `--allowed-failures FILE`, the failing tests that the file lists by full id do not count; this is for mpi4py's own tests that cannot pass on a platform. Both options can be given several times. The script exits with status 0 only when every module runs to the end with no failing test and no skip outside the allowed reasons.
+
+The workflow [`mpi4py.yml`](.github/workflows/mpi4py.yml) runs the suite for every pull request, every push to `main`, and weekly, always with the latest mpi4py release, so that a release that breaks against the stub shows up at once. A failure on Linux or macOS, in classic or ABI mode, on Linux through `mpiexec -n 1`, or on Windows (MSYS2) fails the workflow. On Windows, [`tools/mpi4py-allowed-skips-windows.txt`](tools/mpi4py-allowed-skips-windows.txt) and [`tools/mpi4py-allowed-failures-windows.txt`](tools/mpi4py-allowed-failures-windows.txt) list the skips and failures of mpi4py's own tests that cannot pass there. The job on mpi4py's `master` branch reports without failing the workflow, because `master` may test features that no release has yet. Each job writes its results to the job summary and uploads its logs.
 
 ## ⚙️ Implementation Details
 

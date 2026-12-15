@@ -1,0 +1,11 @@
+# Skip reasons that are expected on Windows only, in addition to tools/mpi4py-allowed-skips.txt.
+# The Windows job passes both files to tools/run_mpi4py.py --allowed-skips. One reason per line,
+# exactly as mpi4py prints it after "skipped"; a line that starts with "#" is a comment.
+
+# Windows has no os.posix_spawn, which test_mpiapi needs to run nm.
+os.posix_spawn
+
+# test_handle opens its file with MPI_MODE_RDONLY | MPI_MODE_CREATE on systems other than POSIX.
+# MPI-5.0 Section 14.2.1 makes that combination erroneous, so MPI_File_open fails with
+# MPI_ERR_AMODE, and the test skips with the class name as reason. To be reported to mpi4py.
+File

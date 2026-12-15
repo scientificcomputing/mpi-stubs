@@ -1,100 +1,225 @@
-name: mpi4py test suite (report only)
+name: mpi4py test suite
 
-# Runs mpi4py's test suite against the stub and reports the results. The job passes even when tests
-# fail, because the suite does not pass against the stub yet. It reports the numbers in the job
-# summary and in a warning on the run, and uploads the logs.
+# Runs mpi4py's test suite against the stub, one test module per process, with tools/run_mpi4py.py.
+# A job fails when a test fails, a module crashes or times out, or a test is skipped for a reason
+# that tools/mpi4py-allowed-skips.txt does not list; on Windows, two more files list the skips and
+# failures of mpi4py's own tests that cannot pass there. The jobs use the latest release of mpi4py,
+# so that a new release that breaks against the stub shows up at once and can be reported
+# upstream; a weekly run catches releases between changes to the stub. The job on mpi4py's master
+# branch is experimental: it reports its results but does not fail the workflow, because master
+# may test features that no release has yet.
 
 on:
   push:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# The event is part of the group, so that a push to main and the weekly run do not cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  MPI4PY_VERSION: "4.1.2"
-  STUB_PREFIX: ${{ github.workspace }}/stub-install
 
 jobs:
   mpi4py:
-    name: mpi4py suite (Linux, report only)
-    runs-on: ubuntu-latest
+    name: mpi4py (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: linux, name: "Linux", os: ubuntu-latest, shell: bash, abi: "0", source: release, mpiexec: false, python: "3.14", experimental: false }
+          - { id: linux-abi, name: "Linux, ABI mode", os: ubuntu-latest, shell: bash, abi: "1", source: release, mpiexec: false, python: "3.14", experimental: false }
+          - { id: linux-mpiexec, name: "Linux, mpiexec -n 1", os: ubuntu-latest, shell: bash, abi: "0", source: release, mpiexec: true, python: "3.14", experimental: false }
+          - { id: macos, name: "macOS", os: macos-latest, shell: bash, abi: "0", source: release, mpiexec: false, python: "3.14", experimental: false }
+          - { id: macos-abi, name: "macOS, ABI mode", os: macos-latest, shell: bash, abi: "1", source: release, mpiexec: false, python: "3.14", experimental: false }
+          - { id: windows, name: "Windows MSYS2", os: windows-latest, shell: "msys2 {0}", abi: "0", source: release, mpiexec: false, python: "3.14", experimental: false }
+          - { id: linux-master, name: "Linux, mpi4py master, not blocking", os: ubuntu-latest, shell: bash, abi: "0", source: master, mpiexec: false, python: "3.x", experimental: true }
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v7
 
-    - name: Install dependencies
+    - name: Install dependencies (Linux)
+      if: runner.os == 'Linux'
       run: |
         sudo apt-get update
         sudo apt-get install -y cmake gcc g++ gfortran ninja-build
 
-    - name: Set up Python
-      uses: actions/setup-python@v6
+    - name: Install dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: brew install gcc ninja
+
+    # MSYS2's Python is the one that can build mpi4py with the MinGW compilers that build the stub.
+    - name: Set up MSYS2 (Windows)
+      if: runner.os == 'Windows'
+      uses: msys2/setup-msys2@v2
       with:
-        python-version: "3.13"
+        msystem: MINGW64
+        update: true
+        install: >-
+          git
+          mingw-w64-x86_64-gcc
+          mingw-w64-x86_64-gcc-fortran
+          mingw-w64-x86_64-cmake
+          mingw-w64-x86_64-ninja
+          mingw-w64-x86_64-python
+          mingw-w64-x86_64-python-pip
+          mingw-w64-x86_64-python-setuptools
+          mingw-w64-x86_64-cython
+
+    # The blocking jobs pin a CPython that the stub has been tested with, so that a new CPython that
+    # mpi4py or Cython does not support yet cannot fail them; the master job takes the newest.
+    - name: Set up Python (Linux and macOS)
+      if: runner.os != 'Windows'
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python }}
 
     - name: Build and install the stub
       run: |
-        cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$STUB_PREFIX"
+        extra=""
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          export FC=$(ls "$(brew --prefix)"/bin/gfortran-* | sort -V | tail -n 1)
+        fi
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          extra="-DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=TRUE"
+        fi
+        cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/stub-install" $extra
         cmake --build build
         cmake --install build
 
-    # The source distribution has the test suite, which the wheel does not.
-    - name: Build mpi4py against the stub
+    # The source distribution has the test suite, which the wheel does not. It comes straight from
+    # PyPI's JSON API: pip download would build its metadata first, which on Windows needs a Cython
+    # that PyPI has no wheel for.
+    - name: Get the mpi4py sources
       run: |
-        python -m pip download --no-deps --no-binary mpi4py --dest sdist "mpi4py==$MPI4PY_VERSION"
-        tar xf "sdist/mpi4py-$MPI4PY_VERSION.tar.gz"
-        MPICC="$STUB_PREFIX/bin/mpicc" python -m pip install --no-cache-dir --no-binary mpi4py \
-          "sdist/mpi4py-$MPI4PY_VERSION.tar.gz"
-        python -c "from mpi4py import MPI; print(MPI.Get_library_version())"
+        if [ "${{ matrix.source }}" = "master" ]; then
+          git clone --depth 1 https://github.com/mpi4py/mpi4py.git mpi4py-src
+        else
+          python - <<'EOF'
+        import json, urllib.request
+        with urllib.request.urlopen("https://pypi.org/pypi/mpi4py/json") as r:
+            info = json.load(r)
+        url = next(u["url"] for u in info["urls"] if u["packagetype"] == "sdist")
+        urllib.request.urlretrieve(url, "mpi4py.tar.gz")
+        print("mpi4py", info["info"]["version"], "from", url)
+        EOF
+          mkdir mpi4py-src
+          tar xf mpi4py.tar.gz -C mpi4py-src --strip-components=1
+        fi
 
-    # The script exits with status 1 when any test fails. This step ignores that status, so the job
-    # passes.
+    # A virtual environment, because MSYS2 does not let pip install into its own Python. On Windows
+    # it reuses MSYS2's Cython and setuptools, since PyPI has no wheels for this Python.
+    # MPI4PY_BUILD_MPIABI is "1" for the ABI-mode jobs and "0", which mpi4py ignores, otherwise.
+    - name: Build mpi4py against the stub
+      env:
+        MPI4PY_BUILD_MPIABI: ${{ matrix.abi }}
+      run: |
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          python -m venv --system-site-packages venv
+          isolation="--no-build-isolation"
+        else
+          python -m venv venv
+          isolation=""
+        fi
+        if [ -e venv/bin/python ]; then py="$PWD/venv/bin/python"; else py="$PWD/venv/Scripts/python.exe"; fi
+        echo "PY=$py" >> "$GITHUB_ENV"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          # Windows Python cannot run the stub's mpicc, a shell script, so a configuration file
+          # gives mpi4py the stub's headers and import library, with Windows paths.
+          printf '[mpi]\ninclude_dirs = %s\nlibrary_dirs = %s\nlibraries = mpi\n' \
+            "$(cygpath -w "$PWD/stub-install/include")" "$(cygpath -w "$PWD/stub-install/lib")" > mpi-stub.cfg
+          # "section,file": without the section, mpi4py splits "file:section" at the colon of the
+          # drive letter.
+          export MPI4PY_BUILD_MPICFG="mpi,$(cygpath -w "$PWD/mpi-stub.cfg")"
+          # mpi4py 4.1.2 compares compiler.gcc_version with the string "4.4", which fails since
+          # setuptools 84, where gcc_version is a packaging Version. The branch only drops
+          # -mno-cygwin, which no GCC since 4.4 accepts, so it always applies to MSYS2's GCC.
+          # mpi4py#830 removed the check on master; until a release has it, the step patches the
+          # line. Once a release no longer has the line, the step says so and can be removed.
+          "$py" - <<'EOF'
+        import pathlib
+        path = pathlib.Path("mpi4py-src/conf/mpidistutils.py")
+        text = path.read_text()
+        old = 'if compiler.gcc_version >= "4.4":'
+        if old in text:
+            print("patching mpi4py's gcc_version check (fixed upstream in mpi4py#830)")
+            path.write_text(text.replace(old, "if True:"))
+        else:
+            print("::notice title=mpi4py gcc_version patch::This mpi4py release has mpi4py#830; "
+                  "remove the patch from the Windows build step.")
+        EOF
+        else
+          export MPICC="$PWD/stub-install/bin/mpicc"
+        fi
+        "$py" -m pip install --no-cache-dir $isolation ./mpi4py-src
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          # Since Python 3.8, Windows does not search PATH for the DLLs that an extension module
+          # needs. mpi4py's MPI module needs the stub's DLL, in stub-install/bin, which needs
+          # MinGW's runtime DLLs, in /mingw64/bin; the virtual environment's python.exe is in
+          # neither directory. A .pth file adds both to the DLL search path of every interpreter
+          # that the environment starts, the test runner's included.
+          "$py" - "$(cygpath -w "$PWD/stub-install/bin")" "$(cygpath -w /mingw64/bin)" <<'EOF'
+        import pathlib, sys, sysconfig
+        pth = pathlib.Path(sysconfig.get_paths()["purelib"]) / "mpi-stubs-dlls.pth"
+        pth.write_text("import os; " + "; ".join(f"os.add_dll_directory({d!r})" for d in sys.argv[1:]) + "\n")
+        print("wrote", pth, "for", sys.argv[1:])
+        EOF
+          # The DLLs that mpi4py's module and the stub import, for when one is still missing.
+          echo "DLLs of mpi4py.MPI:"; objdump -p "$(find venv -name 'MPI*.pyd' | head -n 1)" | grep "DLL Name" || true
+          echo "DLLs of the stub:"; objdump -p stub-install/bin/*.dll | grep "DLL Name" || true
+        fi
+        "$py" -c "import mpi4py; from mpi4py import MPI; print('mpi4py', mpi4py.__version__, 'against', MPI.Get_library_version())"
+
     - name: Run the mpi4py test suite
       # The stub cannot start processes, so MPI_Comm_spawn fails. mpi4py's own switch skips the
       # tests that spawn; without it, mpi4py.futures waits forever for workers that never start.
       env:
         MPI4PY_TEST_SPAWN: "0"
       run: |
-        python tools/run_mpi4py.py "mpi4py-$MPI4PY_VERSION" --out mpi4py-results \
-          --markdown mpi4py-results/report.md || true
+        launcher=""
+        if [ "${{ matrix.mpiexec }}" = "true" ]; then
+          launcher="--mpiexec $PWD/stub-install/bin/mpiexec"
+        fi
+        # Windows adds the skips and the failures of mpi4py's own tests that cannot pass there;
+        # each file explains its entries.
+        lists="--allowed-skips tools/mpi4py-allowed-skips.txt"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          lists="$lists --allowed-skips tools/mpi4py-allowed-skips-windows.txt"
+          lists="$lists --allowed-failures tools/mpi4py-allowed-failures-windows.txt"
+        fi
+        "$PY" tools/run_mpi4py.py mpi4py-src --out mpi4py-results \
+          --markdown mpi4py-results/report.md $lists $launcher
 
     - name: Report the results
       if: always()
       run: |
         if [ ! -f mpi4py-results/summary.json ]; then
-          echo "::warning title=mpi4py suite::The test suite did not run to the end."
+          echo "::error title=mpi4py (${{ matrix.name }})::The test suite did not run to the end."
           exit 0
         fi
+        version=$("$PY" -c "import mpi4py; print(mpi4py.__version__)")
         {
-          echo "## mpi4py $MPI4PY_VERSION test suite against the stub"
+          echo "## mpi4py $version (${{ matrix.name }}) against the stub"
           echo
           cat mpi4py-results/report.md
         } >> "$GITHUB_STEP_SUMMARY"
-        python - <<'EOF'
-        import json
-        results = json.load(open("mpi4py-results/summary.json"))
-        failing = sum(r["failing"] for r in results.values())
-        crashed = sum(1 for r in results.values() if r.get("crash"))
-        timed_out = sum(1 for r in results.values() if r["exit"] == "timeout")
-        passing = sum(1 for r in results.values()
-                      if r["exit"] == 0 and r["failing"] == 0 and r["thread_exc"] == 0)
-        print(f"::warning title=mpi4py suite::{passing} of {len(results)} modules pass. "
-              f"{failing} failing tests, {crashed} crashed modules, {timed_out} timed out.")
-        EOF
 
     - name: Upload the logs
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: mpi4py-results
+        name: mpi4py-results-${{ matrix.id }}
         path: mpi4py-results/
         if-no-files-found: ignore
