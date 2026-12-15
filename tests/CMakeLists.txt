@@ -187,3 +187,15 @@ set_tests_properties(Errors.fatal PROPERTIES
 mpi_stubs_add_test_executable(test_spawn test_spawn.c)
 add_test(NAME Spawn COMMAND test_spawn)
 set_tests_properties(Spawn PROPERTIES LABELS "stub")
+
+# The Fortran kinds MPI_ADDRESS_KIND, MPI_OFFSET_KIND and MPI_COUNT_KIND have the sizes of
+# MPI_Aint, MPI_Offset and MPI_Count, in mpif.h and in the mpi module. Only with the stub's own
+# Fortran layer, built in the same tree; Windows test programs go next to the stub DLL.
+if(TARGET mpistub AND MPI_STUBS_ENABLE_FORTRAN)
+  add_executable(test_fortran_kinds test_fortran_kinds.f90 test_fortran_kinds_c.c)
+  target_link_libraries(test_fortran_kinds PRIVATE mpistub)
+  if(WIN32)
+    set_target_properties(test_fortran_kinds PROPERTIES RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:mpistub>)
+  endif()
+  add_test(NAME FortranKinds COMMAND test_fortran_kinds)
+endif()

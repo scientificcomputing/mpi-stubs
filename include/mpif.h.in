@@ -90,11 +90,13 @@
       PARAMETER (MPI_MAX_PROCESSOR_NAME=256)
       PARAMETER (MPI_MAX_ERROR_STRING=512)
 
-      ! Kinds
+      ! Kinds: integer kinds as wide as MPI_Aint, MPI_Offset and
+      ! MPI_Count. CMake measures the C types and fills in the
+      ! values when it generates mpif.h from mpif.h.in.
       INTEGER MPI_ADDRESS_KIND, MPI_OFFSET_KIND, MPI_COUNT_KIND
-      PARAMETER (MPI_ADDRESS_KIND=8)
-      PARAMETER (MPI_OFFSET_KIND=8)
-      PARAMETER (MPI_COUNT_KIND=8)
+      PARAMETER (MPI_ADDRESS_KIND=@MPI_STUBS_ADDRESS_KIND@)
+      PARAMETER (MPI_OFFSET_KIND=@MPI_STUBS_OFFSET_KIND@)
+      PARAMETER (MPI_COUNT_KIND=@MPI_STUBS_COUNT_KIND@)
 
       ! Sentinel memory addresses
       INTEGER MPI_BOTTOM, MPI_IN_PLACE
