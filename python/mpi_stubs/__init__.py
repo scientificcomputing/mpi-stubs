@@ -49,5 +49,13 @@ def mpif90():
     _program_exit("mpif90")
 
 
+def mpicc_abi():
+    _program_exit("mpicc_abi")
+
+
+def mpicxx_abi():
+    _program_exit("mpicxx_abi")
+
+
 def mpiexec():
     _program_exit("mpiexec")

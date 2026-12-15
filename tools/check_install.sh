@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Install a build of mpi-stubs and check the installed files, then build and run a program with
-# the installed mpicc.
+# Install a build of mpi-stubs and check the installed files and the answers of the compiler
+# wrappers. Then build and run a program with the installed mpicc and mpicc_abi, and, outside
+# Windows, with a CMake project that finds MPI through mpicc.
 #
 # Usage: tools/check_install.sh BUILD_DIR PREFIX VARIANT
 #   VARIANT is "shared" (shared library and Fortran layer) or "static-no-fortran" (static
@@ -34,7 +35,7 @@ esac
 static_files=(lib/libmpi_abi.a)
 fortran_files=(bin/mpif90 include/mpif.h include/mpi.mod)
 
-expect present include/mpi.h bin/mpicc bin/mpicxx bin/mpiexec
+expect present include/mpi.h bin/mpicc bin/mpicxx bin/mpicc_abi bin/mpicxx_abi bin/mpiexec
 case "$variant" in
   shared)
     expect present "${shared_files[@]}" "${fortran_files[@]}"
@@ -47,7 +48,32 @@ case "$variant" in
   *) echo "unknown variant $variant"; exit 1 ;;
 esac
 
-# A program built with the installed mpicc must run. On Windows, it finds the DLL on PATH.
+# The wrappers' queries. A shared library outside Windows is found through an rpath.
+mpicc=$prefix/bin/mpicc
+check_answer() {  # check_answer QUERY EXPECTED
+  local got
+  got=$("$mpicc" "$1")
+  if [ "$got" != "$2" ]; then echo "mpicc $1 gives '$got', expected '$2'"; failed=1; fi
+}
+rpath=""
+if [ "$variant" = shared ] && [ "${shared_files[0]}" != bin/mpi_abi.dll ]; then
+  rpath=$prefix/lib
+fi
+check_answer -showme:libs mpi_abi
+check_answer -showme:incdirs "$prefix/include"
+check_answer -showme:libdirs "$prefix/lib"
+check_answer -showme:compile "-I$prefix/include"
+check_answer -showme:rpath "$rpath"
+if [ -n "$rpath" ]; then
+  check_answer -showme:link "-L$prefix/lib -Wl,-rpath,$prefix/lib -lmpi_abi"
+else
+  check_answer -showme:link "-L$prefix/lib -lmpi_abi"
+fi
+case "$("$mpicc" -show -c x.c)" in
+  *-lmpi_abi*) echo "mpicc -show -c adds link flags when compiling"; failed=1 ;;
+esac
+
+# Programs built with the installed wrappers must run. On Windows, they find the DLL on PATH.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/hello.c" <<'EOF'
@@ -63,8 +89,31 @@ int main(int argc, char **argv) {
   return (major == MPI_ABI_VERSION && out == 5) ? 0 : 1;
 }
 EOF
-"$prefix/bin/mpicc" "$work/hello.c" -o "$work/hello"
-PATH="$prefix/bin:$PATH" "$work/hello" || { echo "the program built with mpicc failed"; failed=1; }
+for wrapper in mpicc mpicc_abi; do
+  "$prefix/bin/$wrapper" "$work/hello.c" -o "$work/hello-$wrapper"
+  PATH="$prefix/bin:$PATH" "$work/hello-$wrapper" || { echo "the program built with $wrapper failed"; failed=1; }
+done
+
+# FindMPI asks mpicc for its flags (-showme:compile and others). Native Windows CMake cannot run
+# a shell script, so the check runs only outside Windows.
+if [ "${shared_files[0]}" != bin/mpi_abi.dll ]; then
+  mkdir "$work/cmake"
+  cp "$work/hello.c" "$work/cmake/"
+  cat > "$work/cmake/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.17)
+project(hello LANGUAGES C)
+find_package(MPI REQUIRED COMPONENTS C)
+add_executable(hello hello.c)
+target_link_libraries(hello PRIVATE MPI::MPI_C)
+CMAKE
+  if cmake -S "$work/cmake" -B "$work/cmake/build" -DMPI_C_COMPILER="$mpicc" > "$work/cmake.log" 2>&1 &&
+     cmake --build "$work/cmake/build" >> "$work/cmake.log" 2>&1 &&
+     "$work/cmake/build/hello"; then
+    :
+  else
+    cat "$work/cmake.log"; echo "the CMake project that finds MPI through mpicc failed"; failed=1
+  fi
+fi
 
 if [ "$failed" -ne 0 ]; then
   echo "check_install: $variant installation in $prefix is wrong"

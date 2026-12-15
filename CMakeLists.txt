@@ -81,32 +81,61 @@ include(GNUInstallDirs)
 # WRAPPER GENERATION
 # ==============================================================================
 
-# Use $0 to resolve the base directory at runtime so scripts are relocatable in Python wheels
-set(SCRIPT_BASE "#!/bin/sh\nDIR=\"$( cd \"$( dirname \"$0\" )/..\" && pwd )\"\n")
-
-set(WRAPPER_SCRIPT_C "${SCRIPT_BASE}exec \"${CMAKE_C_COMPILER}\" -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi_abi\n")
-set(WRAPPER_SCRIPT_CXX "${SCRIPT_BASE}exec \"${CMAKE_CXX_COMPILER}\" -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi_abi\n")
-set(WRAPPER_SCRIPT_FC "${SCRIPT_BASE}exec gfortran -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi_abi\n")
-
-# Copy the physical mpiexec script and FORCE Unix line endings (LF)
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/bin/mpiexec ${CMAKE_CURRENT_BINARY_DIR}/mpiexec NEWLINE_STYLE LF)
-
-
-
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpicc ${WRAPPER_SCRIPT_C})
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpicxx ${WRAPPER_SCRIPT_CXX})
-if(MPI_STUBS_ENABLE_FORTRAN)
-  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpif90 ${WRAPPER_SCRIPT_FC})
+# cmake/mpicc.in is the template for mpicc, mpicxx and mpif90, and for mpicc_abi and mpicxx_abi,
+# the names MPI-5.0 implementations give their ABI wrappers. The scripts find the installation from
+# their own location, so an installation can move (as in a Python wheel). The _abi names are copies,
+# not symbolic links, because a wheel cannot hold links.
+# Relative install directories are taken from the script's prefix; absolute ones are kept.
+foreach(dir INCLUDEDIR LIBDIR BINDIR)
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_${dir}}")
+    set(WRAPPER_${dir} "\"${CMAKE_INSTALL_${dir}}\"")
+  else()
+    set(WRAPPER_${dir} "$prefix/${CMAKE_INSTALL_${dir}}")
+  endif()
+endforeach()
+# A program records the library's directory only when the library is shared. Windows has no rpath,
+# and emscripten links everything into the program.
+if(BUILD_SHARED_LIBS AND NOT WIN32 AND NOT EMSCRIPTEN)
+  set(WRAPPER_RPATH 1)
+else()
+  set(WRAPPER_RPATH 0)
 endif()
 
-
-# Ensure the generated scripts are executable
-file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpicc PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpicxx PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+set(MPI_STUBS_WRAPPERS mpicc mpicxx mpicc_abi mpicxx_abi)
 if(MPI_STUBS_ENABLE_FORTRAN)
-  file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpif90 PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+  list(APPEND MPI_STUBS_WRAPPERS mpif90)
 endif()
-file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpiexec PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+set(MPI_STUBS_SCRIPT_PERMISSIONS
+    OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+foreach(WRAPPER_NAME IN LISTS MPI_STUBS_WRAPPERS)
+  if(WRAPPER_NAME MATCHES "^mpicc")
+    set(WRAPPER_LANGUAGE C)
+    set(WRAPPER_VAR CC)
+    set(WRAPPER_OPTION cc)
+    set(WRAPPER_COMPILER "${CMAKE_C_COMPILER}")
+  elseif(WRAPPER_NAME MATCHES "^mpicxx")
+    set(WRAPPER_LANGUAGE C++)
+    set(WRAPPER_VAR CXX)
+    set(WRAPPER_OPTION cxx)
+    set(WRAPPER_COMPILER "${CMAKE_CXX_COMPILER}")
+  else()
+    set(WRAPPER_LANGUAGE Fortran)
+    set(WRAPPER_VAR FC)
+    set(WRAPPER_OPTION fc)
+    set(WRAPPER_COMPILER "${CMAKE_Fortran_COMPILER}")
+  endif()
+  # configure_file cannot set permissions before CMake 3.19, so configure into a staging
+  # directory and copy with permissions. The scripts keep LF line endings on Windows too.
+  configure_file(cmake/mpicc.in ${CMAKE_CURRENT_BINARY_DIR}/wrappers/${WRAPPER_NAME} @ONLY NEWLINE_STYLE UNIX)
+  file(COPY ${CMAKE_CURRENT_BINARY_DIR}/wrappers/${WRAPPER_NAME}
+       DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
+       FILE_PERMISSIONS ${MPI_STUBS_SCRIPT_PERMISSIONS})
+endforeach()
+
+configure_file(cmake/mpiexec.in ${CMAKE_CURRENT_BINARY_DIR}/wrappers/mpiexec @ONLY NEWLINE_STYLE UNIX)
+file(COPY ${CMAKE_CURRENT_BINARY_DIR}/wrappers/mpiexec
+     DESTINATION ${CMAKE_CURRENT_BINARY_DIR}
+     FILE_PERMISSIONS ${MPI_STUBS_SCRIPT_PERMISSIONS})
 
 # ==============================================================================
 # INSTALLATION
@@ -122,16 +151,12 @@ install(TARGETS mpistub
 
 install(FILES include/mpi.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
-install(PROGRAMS 
-    ${CMAKE_CURRENT_BINARY_DIR}/mpicc
-    ${CMAKE_CURRENT_BINARY_DIR}/mpicxx
-    ${CMAKE_CURRENT_BINARY_DIR}/mpiexec
-    DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
+foreach(script IN LISTS MPI_STUBS_WRAPPERS ITEMS mpiexec)
+  install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/${script} DESTINATION ${CMAKE_INSTALL_BINDIR})
+endforeach()
 
 if(MPI_STUBS_ENABLE_FORTRAN)
   install(FILES include/mpif.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-  install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/mpif90 DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod/
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
           OPTIONAL)
