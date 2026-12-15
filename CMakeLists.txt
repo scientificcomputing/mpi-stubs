@@ -1,6 +1,13 @@
 # 3.17 for MACHO_COMPATIBILITY_VERSION and MACHO_CURRENT_VERSION.
 cmake_minimum_required(VERSION 3.17)
-project(mpistub LANGUAGES C CXX)
+# The version comes from pyproject.toml, so that the Python package, the CMake package and the
+# pkg-config files give the same one.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml MPI_STUBS_VERSION_LINE REGEX "^version = \"[0-9.]+\"$")
+string(REGEX REPLACE "^version = \"([0-9.]+)\"$" "\\1" MPI_STUBS_VERSION "${MPI_STUBS_VERSION_LINE}")
+if(NOT MPI_STUBS_VERSION)
+  message(FATAL_ERROR "No version in pyproject.toml")
+endif()
+project(mpistub VERSION ${MPI_STUBS_VERSION} LANGUAGES C CXX)
 
 # The Fortran layer (mpif.h, the mpi module and mpif90) is optional, because the MPI-5 ABI covers
 # C only and emscripten has no Fortran compiler. It is on by default when CMake finds a Fortran
@@ -171,12 +178,13 @@ file(COPY ${CMAKE_CURRENT_BINARY_DIR}/wrappers/mpiexec
 # INSTALLATION
 # ==============================================================================
 
+# Installed as MPIStubs::mpi_abi in the CMake package below.
+set_target_properties(mpistub PROPERTIES EXPORT_NAME mpi_abi)
 install(TARGETS mpistub
     EXPORT MPIStubTargets
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
 install(FILES include/mpi.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
@@ -191,6 +199,42 @@ if(MPI_STUBS_ENABLE_FORTRAN)
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
           OPTIONAL)
 endif()
+
+# The CMake package, for find_package(MPIStubs CONFIG). Unlike FindMPI with the compiler wrappers,
+# it needs no shell, so it also works with native CMake on Windows.
+include(CMakePackageConfigHelpers)
+set(MPI_STUBS_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/MPIStubs)
+install(EXPORT MPIStubTargets
+        NAMESPACE MPIStubs::
+        FILE MPIStubsTargets.cmake
+        DESTINATION ${MPI_STUBS_CMAKE_DIR})
+configure_package_config_file(cmake/MPIStubsConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/MPIStubsConfig.cmake
+    INSTALL_DESTINATION ${MPI_STUBS_CMAKE_DIR})
+# Versions 0.x make no promise of compatibility between minor versions.
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/MPIStubsConfigVersion.cmake
+    COMPATIBILITY SameMinorVersion)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/MPIStubsConfig.cmake
+              ${CMAKE_CURRENT_BINARY_DIR}/MPIStubsConfigVersion.cmake
+        DESTINATION ${MPI_STUBS_CMAKE_DIR})
+
+# pkg-config files: mpi_abi.pc, after the library, and mpi.pc, the generic name that Debian's
+# mpi-default-dev also uses. A relative install directory is written relative to the .pc file
+# (${pcfiledir}), so the installation can move; an absolute one is kept.
+foreach(dir INCLUDEDIR LIBDIR)
+  if(IS_ABSOLUTE "${CMAKE_INSTALL_${dir}}")
+    set(PC_${dir} "${CMAKE_INSTALL_${dir}}")
+  else()
+    file(RELATIVE_PATH rel "/prefix/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/prefix/${CMAKE_INSTALL_${dir}}")
+    string(REGEX REPLACE "/$" "" rel "${rel}")
+    set(PC_${dir} "\${pcfiledir}/${rel}")
+  endif()
+endforeach()
+configure_file(cmake/mpi.pc.in ${CMAKE_CURRENT_BINARY_DIR}/mpi.pc @ONLY)
+foreach(pc mpi_abi.pc mpi.pc)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mpi.pc RENAME ${pc}
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+endforeach()
 
 # --- Testing ---
 # Tests are off by default, so package builds (pip wheel, Docker, emscripten-forge) skip them.

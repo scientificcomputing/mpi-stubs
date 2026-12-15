@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Install a build of mpi-stubs and check the installed files and the answers of the compiler
-# wrappers. Then build and run a program with the installed mpicc and mpicc_abi, and, outside
-# Windows, with a CMake project that finds MPI through mpicc.
+# wrappers. Then build and run a program in every way the installation offers: with mpicc and
+# mpicc_abi, with a CMake project that uses find_package(MPIStubs), with pkg-config where it is
+# installed, and, outside Windows, with a CMake project that finds MPI through mpicc.
 #
 # Usage: tools/check_install.sh BUILD_DIR PREFIX VARIANT
 #   VARIANT is "shared" (shared library and Fortran layer) or "static-no-fortran" (static
@@ -36,6 +37,8 @@ static_files=(lib/libmpi_abi.a)
 fortran_files=(bin/mpif90 include/mpif.h include/mpi.mod)
 
 expect present include/mpi.h bin/mpicc bin/mpicxx bin/mpicc_abi bin/mpicxx_abi bin/mpiexec
+expect present lib/cmake/MPIStubs/MPIStubsConfig.cmake lib/cmake/MPIStubs/MPIStubsConfigVersion.cmake \
+  lib/cmake/MPIStubs/MPIStubsTargets.cmake lib/pkgconfig/mpi.pc lib/pkgconfig/mpi_abi.pc
 case "$variant" in
   shared)
     expect present "${shared_files[@]}" "${fortran_files[@]}"
@@ -94,25 +97,60 @@ for wrapper in mpicc mpicc_abi; do
   PATH="$prefix/bin:$PATH" "$work/hello-$wrapper" || { echo "the program built with $wrapper failed"; failed=1; }
 done
 
-# FindMPI asks mpicc for its flags (-showme:compile and others). Native Windows CMake cannot run
-# a shell script, so the check runs only outside Windows.
-if [ "${shared_files[0]}" != bin/mpi_abi.dll ]; then
-  mkdir "$work/cmake"
-  cp "$work/hello.c" "$work/cmake/"
-  cat > "$work/cmake/CMakeLists.txt" <<'CMAKE'
-cmake_minimum_required(VERSION 3.17)
-project(hello LANGUAGES C)
-find_package(MPI REQUIRED COMPONENTS C)
-add_executable(hello hello.c)
-target_link_libraries(hello PRIVATE MPI::MPI_C)
-CMAKE
-  if cmake -S "$work/cmake" -B "$work/cmake/build" -DMPI_C_COMPILER="$mpicc" > "$work/cmake.log" 2>&1 &&
-     cmake --build "$work/cmake/build" >> "$work/cmake.log" 2>&1 &&
-     "$work/cmake/build/hello"; then
+windows=no
+if [ "${shared_files[0]}" = bin/mpi_abi.dll ]; then windows=yes; fi
+# Native Windows programs, such as CMake, take Windows paths.
+native_path() { if [ "$windows" = yes ]; then cygpath -m "$1"; else echo "$1"; fi; }
+generator=()
+if command -v ninja > /dev/null; then generator=(-G Ninja); fi
+
+# cmake_project NAME FIND LINK [CMAKE_ARGS...]: configure, build and run a CMake project whose
+# CMakeLists.txt runs FIND and links hello.c with LINK.
+cmake_project() {
+  local name=$1 find=$2 link=$3
+  shift 3
+  local dir=$work/$name
+  mkdir "$dir"
+  cp "$work/hello.c" "$dir/"
+  printf 'cmake_minimum_required(VERSION 3.17)\nproject(hello LANGUAGES C)\n%s\nadd_executable(hello hello.c)\ntarget_link_libraries(hello PRIVATE %s)\n' \
+    "$find" "$link" > "$dir/CMakeLists.txt"
+  if cmake -S "$dir" -B "$dir/build" ${generator[@]+"${generator[@]}"} "$@" > "$dir.log" 2>&1 &&
+     cmake --build "$dir/build" >> "$dir.log" 2>&1 &&
+     PATH="$prefix/bin:$PATH" "$dir/build/hello"; then
     :
   else
-    cat "$work/cmake.log"; echo "the CMake project that finds MPI through mpicc failed"; failed=1
+    cat "$dir.log"; echo "the CMake project that uses $name failed"; failed=1
   fi
+}
+
+# The CMake package needs no shell, so it runs on Windows too. It must also report the variant.
+if [ "$variant" = shared ]; then expected="ON ON"; else expected="OFF OFF"; fi
+cmake_project find_package-MPIStubs "find_package(MPIStubs CONFIG REQUIRED)
+if(NOT \"\${MPIStubs_FORTRAN} \${MPIStubs_SHARED}\" STREQUAL \"$expected\")
+  message(FATAL_ERROR \"MPIStubs_FORTRAN and MPIStubs_SHARED are \${MPIStubs_FORTRAN} \${MPIStubs_SHARED}, expected $expected\")
+endif()" MPIStubs::mpi_abi -DCMAKE_PREFIX_PATH="$(native_path "$prefix")"
+
+# FindMPI asks mpicc for its flags (-showme:compile and others). Native Windows CMake cannot run
+# a shell script, so the check runs only outside Windows.
+if [ "$windows" = no ]; then
+  cmake_project FindMPI "find_package(MPI REQUIRED COMPONENTS C)" MPI::MPI_C -DMPI_C_COMPILER="$mpicc"
+fi
+
+# pkg-config: mpi.pc and mpi_abi.pc give the same flags. Its Libs have no rpath, so the program
+# finds a shared library through the loader's search path.
+if command -v pkg-config > /dev/null; then
+  compiler=$("$mpicc" -show | cut -d' ' -f1)
+  for pc in mpi mpi_abi; do
+    # shellcheck disable=SC2046
+    if "$compiler" "$work/hello.c" -o "$work/hello-$pc" $(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --cflags --libs $pc) &&
+       PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib" DYLD_LIBRARY_PATH="$prefix/lib" "$work/hello-$pc"; then
+      :
+    else
+      echo "the program built with pkg-config $pc failed"; failed=1
+    fi
+  done
+else
+  echo "pkg-config is not installed; the .pc files are not checked"
 fi
 
 if [ "$failed" -ne 0 ]; then
