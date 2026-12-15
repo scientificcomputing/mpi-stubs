@@ -21,6 +21,12 @@ on:
 permissions:
   contents: read
 
+# Test branch, not for merging: every job builds mpi4py from this git ref of
+# github.com/mpi4py/mpi4py instead of the latest release or master. pull/832/head is mpi4py#832,
+# "build: Remove legacy distutils/setuptools workarounds".
+env:
+  MPI4PY_GIT_REF: pull/832/head
+
 # The event is part of the group, so that a push to main and the weekly run do not cancel each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -104,7 +110,12 @@ jobs:
     # that PyPI has no wheel for.
     - name: Get the mpi4py sources
       run: |
-        if [ "${{ matrix.source }}" = "master" ]; then
+        if [ -n "${MPI4PY_GIT_REF:-}" ]; then
+          git init -q mpi4py-src
+          git -C mpi4py-src fetch -q --depth 1 https://github.com/mpi4py/mpi4py.git "$MPI4PY_GIT_REF"
+          git -C mpi4py-src checkout -q FETCH_HEAD
+          echo "mpi4py from $MPI4PY_GIT_REF at $(git -C mpi4py-src log -1 --format='%h %s')"
+        elif [ "${{ matrix.source }}" = "master" ]; then
           git clone --depth 1 https://github.com/mpi4py/mpi4py.git mpi4py-src
         else
           python - <<'EOF'
