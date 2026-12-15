@@ -1,15 +1,41 @@
 # 3.17 for MACHO_COMPATIBILITY_VERSION and MACHO_CURRENT_VERSION.
 cmake_minimum_required(VERSION 3.17)
-project(mpistub LANGUAGES C CXX Fortran)
+project(mpistub LANGUAGES C CXX)
 
-# Source files
-set(MPI_STUB_SOURCES src/mpi.c src/mpi.f90)
+# The Fortran layer (mpif.h, the mpi module and mpif90) is optional, because the MPI-5 ABI covers
+# C only and emscripten has no Fortran compiler. It is on by default when CMake finds a Fortran
+# compiler, except under emscripten; with -DMPI_STUBS_ENABLE_FORTRAN=ON, a missing compiler is an
+# error. The C library always defines the Fortran sentinels and the mpi_*_ entry points, so it
+# links without any Fortran object.
+include(CheckLanguage)
+check_language(Fortran)
+if(CMAKE_Fortran_COMPILER AND NOT EMSCRIPTEN)
+  set(MPI_STUBS_FORTRAN_DEFAULT ON)
+else()
+  set(MPI_STUBS_FORTRAN_DEFAULT OFF)
+endif()
+option(MPI_STUBS_ENABLE_FORTRAN "Build the Fortran layer: mpif.h, the mpi module and mpif90"
+       ${MPI_STUBS_FORTRAN_DEFAULT})
+message(STATUS "mpi-stubs: Fortran layer ${MPI_STUBS_ENABLE_FORTRAN}")
 
-# Tell CMake where to put the generated .mod file during build and install
-set(CMAKE_Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod)
+set(MPI_STUB_SOURCES src/mpi.c)
+if(MPI_STUBS_ENABLE_FORTRAN)
+  enable_language(Fortran)
+  list(APPEND MPI_STUB_SOURCES src/mpi.f90)
+  # Tell CMake where to put the generated .mod file during build and install
+  set(CMAKE_Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod)
+endif()
 
-# Build as a shared library
-add_library(mpistub SHARED ${MPI_STUB_SOURCES})
+# Shared by default, static under emscripten, where packages link a static libmpi_abi.a into the
+# program. -DBUILD_SHARED_LIBS=ON or OFF overrides the default. The code is position independent
+# either way, so that a static library can go into a Python extension module.
+if(EMSCRIPTEN)
+  option(BUILD_SHARED_LIBS "Build libmpi_abi as a shared library" OFF)
+else()
+  option(BUILD_SHARED_LIBS "Build libmpi_abi as a shared library" ON)
+endif()
+add_library(mpistub ${MPI_STUB_SOURCES})
+set_target_properties(mpistub PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # MPI-5.0 Section 21.2.1 names the ABI library "mpi_abi". Its version is the ABI's major version,
 # MPI_ABI_VERSION in mpi.h, as in MPICH, Open MPI and the MPI Forum's reference stubs
@@ -34,7 +60,8 @@ set_target_properties(mpistub PROPERTIES
 )
 # On Windows, the DLL is mpi_abi.dll without MinGW's "lib" prefix, the name that mpi4py and the
 # reference stubs load. The import library keeps the prefix, libmpi_abi.dll.a, so -lmpi_abi links.
-if(WIN32)
+# A static library keeps the prefix too: libmpi_abi.a.
+if(WIN32 AND BUILD_SHARED_LIBS)
   set_target_properties(mpistub PROPERTIES PREFIX "")
 endif()
 
@@ -68,13 +95,17 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/bin/mpiexec ${CMAKE_CURRENT_BINARY_DI
 
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpicc ${WRAPPER_SCRIPT_C})
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpicxx ${WRAPPER_SCRIPT_CXX})
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpif90 ${WRAPPER_SCRIPT_FC})
+if(MPI_STUBS_ENABLE_FORTRAN)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/mpif90 ${WRAPPER_SCRIPT_FC})
+endif()
 
 
 # Ensure the generated scripts are executable
 file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpicc PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpicxx PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpif90 PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+if(MPI_STUBS_ENABLE_FORTRAN)
+  file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpif90 PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+endif()
 file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/mpiexec PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 
 # ==============================================================================
@@ -89,23 +120,22 @@ install(TARGETS mpistub
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-install(FILES 
-    include/mpi.h 
-    include/mpif.h 
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
+install(FILES include/mpi.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 install(PROGRAMS 
     ${CMAKE_CURRENT_BINARY_DIR}/mpicc
     ${CMAKE_CURRENT_BINARY_DIR}/mpicxx
-    ${CMAKE_CURRENT_BINARY_DIR}/mpif90
     ${CMAKE_CURRENT_BINARY_DIR}/mpiexec
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod/ 
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} 
-        OPTIONAL)
+if(MPI_STUBS_ENABLE_FORTRAN)
+  install(FILES include/mpif.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/mpif90 DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod/
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+          OPTIONAL)
+endif()
 
 # --- Testing ---
 # Tests are off by default, so package builds (pip wheel, Docker, emscripten-forge) skip them.
