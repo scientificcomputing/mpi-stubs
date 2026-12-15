@@ -29,7 +29,7 @@ mpiexec = "mpi_stubs:mpiexec"
 
 [tool.scikit-build]
 # Include the Python wrapper module
-wheel.packages = ["python/mpi_stubs"]
+wheel.packages = ["src/mpi_stubs"]
 # Tell CMake to install its artifacts into an inner 'data' folder
 wheel.install-dir = "mpi_stubs/data"
 
