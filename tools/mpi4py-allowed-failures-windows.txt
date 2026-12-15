@@ -1,0 +1,9 @@
+# Tests of mpi4py that cannot pass against the stub on Windows. The Windows job passes this file
+# to tools/run_mpi4py.py --allowed-failures. One full test id per line; a line that starts with "#"
+# is a comment. The runner reports an entry whose test passes, so that it can be removed.
+
+# On Windows, TestMPIABI.setUp sets the library to load only for Intel MPI and Microsoft MPI. For
+# any other MPI, the stub included, it is never set, and both tests fail with an AttributeError
+# before they test anything. To be reported to mpi4py.
+test_package.TestMPIABI.testGetFromLibMPI
+test_package.TestMPIABI.testLibMPI
