@@ -19,10 +19,13 @@ that started.
 The script also records the reason of every skipped test. mpi4py skips a whole test class when a
 feature probe fails, so a regression can turn tests into skips instead of failures. With
 --allowed-skips FILE, a skip whose reason is not listed in FILE counts against its module like a
-failing test.
+failing test. With --allowed-failures FILE, the failing tests listed in FILE, by full id such as
+test_package.TestMPIABI.testLibMPI, do not count; this is for tests of mpi4py itself that cannot
+pass on a platform. Both options can be given several times, and the lists add up. A listed
+failure whose test passes is reported, so that its entry can go.
 
-The exit status is 0 only when every module ran to the end with no failing tests, no thread
-exceptions and no skips outside the allowed reasons.
+The exit status is 0 only when every module ran to the end with no failing tests outside the
+allowed ones, no thread exceptions and no skips outside the allowed reasons.
 
 mpi4py must already be built against the stub, for example with
 ``MPICC=<prefix>/bin/mpicc python -m pip install --no-binary mpi4py mpi4py``.
@@ -30,13 +33,14 @@ mpi4py must already be built against the stub, for example with
 Usage:
   python tools/run_mpi4py.py <mpi4py-source-dir> [--out DIR] [--python EXE] [--timeout SECONDS]
                              [--select REGEX] [--mpiexec EXE] [--markdown FILE]
-                           [--allowed-skips FILE]
+                             [--allowed-skips FILE]... [--allowed-failures FILE]...
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import dataclasses
 import json
 import os
 import pathlib
@@ -64,23 +68,35 @@ def parse_args() -> argparse.Namespace:
                    help="run each module through this mpiexec with -n 1")
     p.add_argument("--markdown", type=pathlib.Path, default=None,
                    help="also write the results as a Markdown report to this file")
-    p.add_argument("--allowed-skips", type=pathlib.Path, default=None,
+    p.add_argument("--allowed-skips", type=pathlib.Path, action="append", default=None,
                    help="file with the skip reasons to accept, one per line; a line that starts "
-                        "with '#' is a comment. A skip for any other reason counts against its module")
+                        "with '#' is a comment. A skip for any other reason counts against its "
+                        "module. May be given several times")
+    p.add_argument("--allowed-failures", type=pathlib.Path, action="append", default=None,
+                   help="file with the full ids of failing tests to accept, one per line, in the "
+                        "same format. May be given several times")
     return p.parse_args()
 
 
-def read_allowed_skips(path: pathlib.Path | None) -> set[str] | None:
-    """Return the skip reasons listed in path, or None to accept every reason."""
-    if path is None:
+def read_list(paths: list[pathlib.Path] | None) -> set[str] | None:
+    """Return the entries of the files, or None if no file is given."""
+    if paths is None:
         return None
-    reasons = set()
-    for line in path.read_text().splitlines():
-        # Only a whole line is a comment, since a reason may contain '#'.
-        line = line.strip()
-        if line and not line.startswith("#"):
-            reasons.add(line)
-    return reasons
+    entries = set()
+    for path in paths:
+        for line in path.read_text().splitlines():
+            # Only a whole line is a comment, since a reason may contain '#'.
+            line = line.strip()
+            if line and not line.startswith("#"):
+                entries.add(line)
+    return entries
+
+
+@dataclasses.dataclass
+class Policy:
+    """What a module may do and still pass."""
+    skips: set[str] | None = None        # allowed skip reasons, or None for any
+    failures: set[str] = dataclasses.field(default_factory=set)  # allowed failing test ids
 
 
 # unittest -v prints a skip as "skipped " and the repr() of the reason, at the end of the line that
@@ -143,16 +159,32 @@ def run_module(args: argparse.Namespace, module: str) -> dict:
     return res
 
 
-def unexpected_skips(res: dict, allowed: set[str] | None) -> dict[str, int]:
+def unexpected_skips(res: dict, policy: Policy) -> dict[str, int]:
     """Return the skip reasons of a module that are not allowed, with their counts."""
-    if allowed is None:
+    if policy.skips is None:
         return {}
-    return {r: n for r, n in res["skips"].items() if r not in allowed}
+    return {r: n for r, n in res["skips"].items() if r not in policy.skips}
 
 
-def module_passed(res: dict, allowed: set[str] | None = None) -> bool:
-    return (res["exit"] == 0 and res["failing"] == 0 and res["thread_exc"] == 0
-            and not unexpected_skips(res, allowed) and not res.get("skip_mismatch"))
+def unexpected_failures(res: dict, policy: Policy) -> list[str]:
+    """Return the failing tests of a module that are not allowed."""
+    return [t for t in res["failing_tests"] if t not in policy.failures]
+
+
+def allowed_failing(results: dict, policy: Policy) -> list[str]:
+    """Return the failing tests of all modules that are allowed to fail."""
+    return sorted(t for r in results.values() for t in r["failing_tests"] if t in policy.failures)
+
+
+def module_passed(res: dict, policy: Policy) -> bool:
+    if res.get("crash") or res["exit"] == "timeout" or res["thread_exc"]:
+        return False
+    if unexpected_failures(res, policy) or unexpected_skips(res, policy):
+        return False
+    if res.get("skip_mismatch"):
+        return False
+    # unittest exits with 1 when a test fails; that is fine only if every failure is allowed.
+    return res["exit"] == 0 or (res["exit"] == 1 and bool(res["failing_tests"]))
 
 
 def md_code(text: str) -> str:
@@ -162,10 +194,10 @@ def md_code(text: str) -> str:
     return f"{fence}{pad}{text.replace('|', chr(92) + '|')}{pad}{fence}"
 
 
-def markdown_report(results: dict, totals: dict, allowed: set[str] | None) -> str:
+def markdown_report(results: dict, totals: dict, policy: Policy) -> str:
     """Return the results as Markdown: totals first, then one row for each module that fails,
-    then the skip reasons."""
-    passed = sum(module_passed(r, allowed) for r in results.values())
+    then the allowed failures, then the skip reasons."""
+    passed = sum(module_passed(r, policy) for r in results.values())
     lines = [
         "| Modules passing | Tests run | Failing tests | Skipped | Thread exceptions |",
         "|---|---|---|---|---|",
@@ -173,7 +205,7 @@ def markdown_report(results: dict, totals: dict, allowed: set[str] | None) -> st
         f"| {totals['skipped']} | {totals['thread_exc']} |",
         "",
     ]
-    failed = {m: r for m, r in results.items() if not module_passed(r, allowed)}
+    failed = {m: r for m, r in results.items() if not module_passed(r, policy)}
     if failed:
         lines += ["| Module | Result | Ran | Failing | Skipped | Last test started |",
                   "|---|---|---|---|---|---|"]
@@ -183,9 +215,10 @@ def markdown_report(results: dict, totals: dict, allowed: set[str] | None) -> st
                 parts.append(f"crashed ({r['crash']})")
             elif r["exit"] == "timeout":
                 parts.append("timed out")
-            elif r["failing"] or r["thread_exc"] or r["exit"] != 0:
+            elif (unexpected_failures(r, policy) or r["thread_exc"]
+                  or (r["exit"] != 0 and not r["failing_tests"])):
                 parts.append("failed")
-            bad = unexpected_skips(r, allowed)
+            bad = unexpected_skips(r, policy)
             if bad:
                 parts.append("unexpected skips: " + ", ".join(
                     f"{md_code(reason)} ({n})" for reason, n in sorted(bad.items())))
@@ -194,8 +227,12 @@ def markdown_report(results: dict, totals: dict, allowed: set[str] | None) -> st
             result = "; ".join(parts)
             last = md_code(r["last_test"]) if r.get("last_test") else ""
             ran = "" if r["ran"] is None else r["ran"]
-            lines.append(f"| {md_code(m)} | {result} | {ran} | {r['failing']} | {r['skipped']} | {last} |")
+            lines.append(f"| {md_code(m)} | {result} | {ran} | {r['failing']} "
+                         f"| {r['skipped']} | {last} |")
         lines.append("")
+    accepted = allowed_failing(results, policy)
+    if accepted:
+        lines += ["| Allowed failure |", "|---|", *(f"| {md_code(t)} |" for t in accepted), ""]
     skips: dict[str, int] = {}
     for r in results.values():
         for reason, n in r["skips"].items():
@@ -203,14 +240,14 @@ def markdown_report(results: dict, totals: dict, allowed: set[str] | None) -> st
     if skips:
         lines += ["| Skip reason | Tests | Allowed |", "|---|---|---|"]
         for reason, n in sorted(skips.items(), key=lambda kv: (-kv[1], kv[0])):
-            ok = "yes" if allowed is None or reason in allowed else "**no**"
+            ok = "yes" if policy.skips is None or reason in policy.skips else "**no**"
             lines.append(f"| {md_code(reason)} | {n} | {ok} |")
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
     args = parse_args()
-    allowed = read_allowed_skips(args.allowed_skips)
+    policy = Policy(read_list(args.allowed_skips), read_list(args.allowed_failures) or set())
     args.source = args.source.resolve()
     # The modules run in the source directory, so a relative path to the interpreter must not
     # be resolved there. abspath keeps symbolic links: a virtual environment's python is one.
@@ -240,9 +277,9 @@ def main() -> int:
     totals = {k: sum(r[k] for r in results.values() if isinstance(r[k], int)) for k in COUNTS}
     crashed = sorted(m for m, r in results.items() if r.get("crash"))
     timed_out = sorted(m for m, r in results.items() if r["exit"] == "timeout")
-    passed = sum(module_passed(r, allowed) for r in results.values())
-    skipped_badly = {m: unexpected_skips(r, allowed) for m, r in results.items()
-                     if unexpected_skips(r, allowed)}
+    passed = sum(module_passed(r, policy) for r in results.values())
+    skipped_badly = {m: unexpected_skips(r, policy) for m, r in results.items()
+                     if unexpected_skips(r, policy)}
     print(f"TOTAL {json.dumps(totals)}")
     print(f"modules: {len(modules)} run, {passed} passed, "
           f"{len(crashed)} crashed {crashed}, {len(timed_out)} timed out {timed_out}")
@@ -251,8 +288,17 @@ def main() -> int:
     mismatched = sorted(m for m, r in results.items() if r.get("skip_mismatch"))
     if mismatched:
         print(f"skips found do not match unittest's skip count: {mismatched}")
+    accepted = allowed_failing(results, policy)
+    if accepted:
+        print(f"allowed failures: {accepted}")
+    # A listed failure whose module ran and passed it: the entry is stale.
+    ran = {m for m, r in results.items() if r["ran"] is not None}
+    stale = sorted(t for t in policy.failures
+                   if t.split(".", 1)[0] in ran and t not in accepted)
+    if stale:
+        print(f"allowed failures that passed, whose entries can go: {stale}")
     if args.markdown:
-        args.markdown.write_text(markdown_report(results, totals, allowed))
+        args.markdown.write_text(markdown_report(results, totals, policy))
     return 0 if passed == len(modules) else 1
 
 

@@ -2,11 +2,12 @@ name: mpi4py test suite
 
 # Runs mpi4py's test suite against the stub, one test module per process, with tools/run_mpi4py.py.
 # A job fails when a test fails, a module crashes or times out, or a test is skipped for a reason
-# that tools/mpi4py-allowed-skips.txt does not list. The jobs use the latest release of mpi4py, so
-# that a new release that breaks against the stub shows up at once and can be reported upstream;
-# a weekly run catches releases between changes to the stub. Jobs marked experimental report their
-# results but do not fail the workflow: Windows until it passes, and mpi4py's master branch, whose
-# tests may need features that no release has yet.
+# that tools/mpi4py-allowed-skips.txt does not list; on Windows, two more files list the skips and
+# failures of mpi4py's own tests that cannot pass there. The jobs use the latest release of mpi4py,
+# so that a new release that breaks against the stub shows up at once and can be reported
+# upstream; a weekly run catches releases between changes to the stub. The job on mpi4py's master
+# branch is experimental: it reports its results but does not fail the workflow, because master
+# may test features that no release has yet.
 
 on:
   push:
@@ -42,7 +43,7 @@ jobs:
           - { id: linux-mpiexec, name: "Linux, mpiexec -n 1", os: ubuntu-latest, shell: bash, abi: "0", source: release, mpiexec: true, python: "3.14", experimental: false }
           - { id: macos, name: "macOS", os: macos-latest, shell: bash, abi: "0", source: release, mpiexec: false, python: "3.14", experimental: false }
           - { id: macos-abi, name: "macOS, ABI mode", os: macos-latest, shell: bash, abi: "1", source: release, mpiexec: false, python: "3.14", experimental: false }
-          - { id: windows, name: "Windows MSYS2, not blocking yet", os: windows-latest, shell: "msys2 {0}", abi: "0", source: release, mpiexec: false, python: "3.14", experimental: true }
+          - { id: windows, name: "Windows MSYS2", os: windows-latest, shell: "msys2 {0}", abi: "0", source: release, mpiexec: false, python: "3.14", experimental: false }
           - { id: linux-master, name: "Linux, mpi4py master, not blocking", os: ubuntu-latest, shell: bash, abi: "0", source: master, mpiexec: false, python: "3.x", experimental: true }
 
     steps:
@@ -142,17 +143,22 @@ jobs:
           # "section,file": without the section, mpi4py splits "file:section" at the colon of the
           # drive letter.
           export MPI4PY_BUILD_MPICFG="mpi,$(cygpath -w "$PWD/mpi-stub.cfg")"
-          # mpi4py compares compiler.gcc_version with the string "4.4", which fails since setuptools
-          # 84, where gcc_version is a packaging Version. The branch only drops -mno-cygwin, which
-          # no GCC since 4.4 accepts, so it always applies to MSYS2's GCC. Until mpi4py changes the
-          # line, the step patches it, and prints whether it still found the line.
+          # mpi4py 4.1.2 compares compiler.gcc_version with the string "4.4", which fails since
+          # setuptools 84, where gcc_version is a packaging Version. The branch only drops
+          # -mno-cygwin, which no GCC since 4.4 accepts, so it always applies to MSYS2's GCC.
+          # mpi4py#830 removed the check on master; until a release has it, the step patches the
+          # line. Once a release no longer has the line, the step says so and can be removed.
           "$py" - <<'EOF'
         import pathlib
         path = pathlib.Path("mpi4py-src/conf/mpidistutils.py")
         text = path.read_text()
         old = 'if compiler.gcc_version >= "4.4":'
-        print("patching mpi4py's gcc_version check:", old in text)
-        path.write_text(text.replace(old, "if True:"))
+        if old in text:
+            print("patching mpi4py's gcc_version check (fixed upstream in mpi4py#830)")
+            path.write_text(text.replace(old, "if True:"))
+        else:
+            print("::notice title=mpi4py gcc_version patch::This mpi4py release has mpi4py#830; "
+                  "remove the patch from the Windows build step.")
         EOF
         else
           export MPICC="$PWD/stub-install/bin/mpicc"
@@ -186,8 +192,15 @@ jobs:
         if [ "${{ matrix.mpiexec }}" = "true" ]; then
           launcher="--mpiexec $PWD/stub-install/bin/mpiexec"
         fi
+        # Windows adds the skips and the failures of mpi4py's own tests that cannot pass there;
+        # each file explains its entries.
+        lists="--allowed-skips tools/mpi4py-allowed-skips.txt"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          lists="$lists --allowed-skips tools/mpi4py-allowed-skips-windows.txt"
+          lists="$lists --allowed-failures tools/mpi4py-allowed-failures-windows.txt"
+        fi
         "$PY" tools/run_mpi4py.py mpi4py-src --out mpi4py-results \
-          --markdown mpi4py-results/report.md --allowed-skips tools/mpi4py-allowed-skips.txt $launcher
+          --markdown mpi4py-results/report.md $lists $launcher
 
     - name: Report the results
       if: always()
