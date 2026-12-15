@@ -31,7 +31,17 @@ cd mpi-stubs
 pip install .
 ```
 
-*Note: You will need CMake and a C/C++/Fortran compiler installed on your system to build the package.*
+*Note: You will need CMake and a C and C++ compiler to build the package. A Fortran compiler is optional; see the build options below.*
+
+### Build options
+
+| CMake option | Default | Effect |
+|---|---|---|
+| `MPI_STUBS_ENABLE_FORTRAN` | `ON` if CMake finds a Fortran compiler, `OFF` under emscripten | Builds the Fortran layer: `mpif.h`, the `mpi` module and `mpif90`. The MPI-5 ABI covers C only, so the C library is the same either way. `ON` without a Fortran compiler is an error. |
+| `BUILD_SHARED_LIBS` | `ON`, `OFF` under emscripten | Builds `libmpi_abi` as a shared library, or as the static `libmpi_abi.a`. Both are position independent, so the static library can go into a Python extension module. |
+| `BUILD_TESTING` | `OFF` | Builds the C tests (see Testing). |
+
+`tools/check_install.sh` installs a build and checks the installed files against these options.
 
 ## 🛠️ Usage
 

@@ -8,13 +8,25 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test (${{ matrix.os }}, ${{ matrix.build_type }})
+    name: Build & Test (${{ matrix.os }}, ${{ matrix.build_type }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false # Prevents cancelling other OS jobs if one fails
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         build_type: [Debug, Release]
+        variant: [shared]
+        # A static library without the Fortran layer, the configuration that emscripten builds by
+        # default, on Linux and on Windows, where the library's file names differ most.
+        include:
+          - os: ubuntu-latest
+            build_type: Debug
+            variant: static-no-fortran
+          - os: windows-latest
+            build_type: Debug
+            variant: static-no-fortran
+    env:
+      VARIANT_ARGS: ${{ matrix.variant == 'static-no-fortran' && '-DBUILD_SHARED_LIBS=OFF -DMPI_STUBS_ENABLE_FORTRAN=OFF' || '' }}
 
     steps:
     - name: Checkout repository
@@ -61,7 +73,8 @@ jobs:
         cmake -B build -S . \
           -G Ninja \
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-          -DBUILD_TESTING=ON
+          -DBUILD_TESTING=ON \
+          $VARIANT_ARGS
 
     - name: Build Stub (Unix)
       if: runner.os != 'Windows'
@@ -81,7 +94,8 @@ jobs:
           -G Ninja \
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
           -DBUILD_TESTING=ON \
-          -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=TRUE
+          -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=TRUE \
+          $VARIANT_ARGS
 
     - name: Build Stub (Windows)
       if: runner.os == 'Windows'
@@ -93,3 +107,15 @@ jobs:
       shell: msys2 {0}
       working-directory: build
       run: ctest --output-on-failure
+
+    # --- 5. Install, and build a program with the installed mpicc ---
+    # The installed files must match the variant: the library's file names, and mpif90, mpif.h and
+    # the mpi module only with the Fortran layer.
+    - name: Check the installation (Unix)
+      if: runner.os != 'Windows'
+      run: bash tools/check_install.sh build install ${{ matrix.variant }}
+
+    - name: Check the installation (Windows)
+      if: runner.os == 'Windows'
+      shell: msys2 {0}
+      run: bash tools/check_install.sh build install ${{ matrix.variant }}

@@ -19,9 +19,15 @@ BIN_DIR = DATA_DIR / "bin"
 def _program_exit(name: str):
     exe = BIN_DIR / name
     if not exe.exists():
+        hint = (
+            " mpif90 exists only when the package is built with a Fortran compiler"
+            " (MPI_STUBS_ENABLE_FORTRAN)."
+            if name == "mpif90"
+            else ""
+        )
         raise FileNotFoundError(
             f"Executable {name} not found at {exe}. "
-            "Ensure the package was compiled and installed correctly."
+            "Ensure the package was compiled and installed correctly." + hint
         )
 
     # Prepend the package bin directory to PATH so internal scripts can find each other
