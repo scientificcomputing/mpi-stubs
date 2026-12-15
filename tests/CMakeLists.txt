@@ -8,15 +8,16 @@ project(mpi-stubs-tests LANGUAGES C)
 #    in the same tree (MPI::MPI_C is an alias of the mpistub target).
 #
 # 2. Standalone, against any installed MPI (the stub, an MPI-5 ABI library, MPICH, Open MPI),
-#    using FindMPI's MPI::MPI_C. Either use the MPI compiler wrapper as the C compiler:
-#      cmake -S tests -B build-tests -DCMAKE_C_COMPILER=<prefix>/bin/mpicc
-#    or point FindMPI at the header and library directly:
-#      cmake -S tests -B build-tests -DMPI_C_HEADER_DIR=<prefix>/include \
-#            -DMPI_C_LIB_NAMES=mpi_abi -DMPI_mpi_abi_LIBRARY=<library>
-#    where <library> is <prefix>/lib/libmpi_abi.so on Linux, <prefix>/lib/libmpi_abi.dylib on
-#    macOS, and the import library <prefix>/lib/libmpi_abi.dll.a on Windows (MinGW).
-#    (-DMPI_C_COMPILER=<prefix>/bin/mpicc does not work with the stub yet: FindMPI queries the
-#    wrapper with -show/-showme, which the stub's wrappers don't support.)
+#    using FindMPI's MPI::MPI_C, in one of three ways:
+#    a. Use the MPI compiler wrapper as the C compiler:
+#         cmake -S tests -B build-tests -DCMAKE_C_COMPILER=<prefix>/bin/mpicc
+#    b. Let FindMPI ask the wrapper for its flags (outside Windows, where CMake can run it):
+#         cmake -S tests -B build-tests -DMPI_C_COMPILER=<prefix>/bin/mpicc
+#    c. Point FindMPI at the header and library directly:
+#         cmake -S tests -B build-tests -DMPI_C_HEADER_DIR=<prefix>/include \
+#               -DMPI_C_LIB_NAMES=mpi_abi -DMPI_mpi_abi_LIBRARY=<library>
+#       where <library> is <prefix>/lib/libmpi_abi.so on Linux, <prefix>/lib/libmpi_abi.dylib
+#       on macOS, and the import library <prefix>/lib/libmpi_abi.dll.a on Windows (MinGW).
 #    Tests labelled "stub" check behaviour specific to the stub (for example the granted thread
 #    level); exclude them when testing another MPI with `ctest -LE stub`.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

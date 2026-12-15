@@ -55,7 +55,20 @@ You can use `mpicc`, `mpicxx`, and `mpif90` directly from your terminal:
 mpicc my_mpi_code.c -o my_program
 ```
 
-Behind the scenes, these wrappers intercept the call, attach the correct include paths to `mpi.h`, link `libmpi_abi`, and pass the rest of the arguments to your system's underlying compiler (e.g., `gcc` or `clang`).
+Behind the scenes, these wrappers intercept the call, attach the correct include paths to `mpi.h`, link `libmpi_abi`, and pass the rest of the arguments to your system's underlying compiler (e.g., `gcc` or `clang`). `mpicc_abi` and `mpicxx_abi` are the same wrappers under the names that MPI-5.0 implementations give their ABI wrappers.
+
+The wrappers use the compiler that mpi-stubs was configured with. To use another, pass `-cc=<compiler>` (`-cxx=`, `-fc=`), or set `MPI_STUBS_CC` or `MPI_CC` (`MPI_STUBS_CXX`, `MPI_CXX`, `MPI_STUBS_FC`, `MPI_FC`). The wrappers do not read `CC`, `CXX` or `FC`, because a build that sets `CC=mpicc` would make `mpicc` call itself.
+
+The wrappers also answer the queries of MPICH and Open MPI, which build systems such as CMake's `FindMPI` use:
+
+| Query | Prints |
+|---|---|
+| `-show`, `-showme` | the command the wrapper would run |
+| `-compile_info`, `-link_info` | the command for compiling only, or for linking |
+| `-showme:compile`, `-showme:link` | the compile flags, or the link flags |
+| `-showme:incdirs`, `-showme:libdirs`, `-showme:libs` | the include directory, the library directory, or `mpi_abi` |
+
+Link flags are added only when the wrapper links, not with `-c`, `-S`, `-E`, `-M` or `-MM`. With a shared library outside Windows, the link flags record the library's directory as an rpath.
 
 ### Running Code
 
