@@ -37,7 +37,7 @@ pip install .
 
 | CMake option | Default | Effect |
 |---|---|---|
-| `MPI_STUBS_ENABLE_FORTRAN` | `ON` if CMake finds a Fortran compiler, `OFF` under emscripten | Builds the Fortran layer: `mpif.h`, the `mpi` module and `mpif90`. The MPI-5 ABI covers C only, so the C library is the same either way. `ON` without a Fortran compiler is an error. |
+| `MPI_STUBS_ENABLE_FORTRAN` | `ON` if CMake finds a Fortran compiler, `OFF` under emscripten | Builds the Fortran layer: `mpif.h`, the `mpi` module and `mpif90`. `MPI_ADDRESS_KIND`, `MPI_OFFSET_KIND` and `MPI_COUNT_KIND` are as wide as the target's `MPI_Aint`, `MPI_Offset` and `MPI_Count`. The MPI-5 ABI covers C only, so the C library is the same either way. `ON` without a Fortran compiler is an error. |
 | `BUILD_SHARED_LIBS` | `ON`, `OFF` under emscripten | Builds `libmpi_abi` as a shared library, or as the static `libmpi_abi.a`. Both are position independent, so the static library can go into a Python extension module. |
 | `BUILD_TESTING` | `OFF` | Builds the C tests (see Testing). |
 

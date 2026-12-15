@@ -24,6 +24,32 @@ if(MPI_STUBS_ENABLE_FORTRAN)
   list(APPEND MPI_STUB_SOURCES src/mpi.f90)
   # Tell CMake where to put the generated .mod file during build and install
   set(CMAKE_Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod)
+
+  # mpif.h is generated from include/mpif.h.in. MPI_ADDRESS_KIND, MPI_OFFSET_KIND and
+  # MPI_COUNT_KIND must be integer kinds as wide as MPI_Aint, MPI_Offset and MPI_Count, which
+  # depend on the target: MPI_Aint has 4 bytes on wasm32. check_type_size only compiles, so it
+  # works when cross-compiling. A kind is written as SELECTED_INT_KIND(r), the smallest kind
+  # with r decimal digits, because kind numbers equal byte counts only by convention.
+  include(CheckTypeSize)
+  set(CMAKE_REQUIRED_INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set(CMAKE_EXTRA_INCLUDE_FILES mpi.h)
+  foreach(kind ADDRESS:MPI_Aint OFFSET:MPI_Offset COUNT:MPI_Count)
+    string(REPLACE ":" ";" kind "${kind}")
+    list(GET kind 0 name)
+    list(GET kind 1 ctype)
+    check_type_size(${ctype} MPI_STUBS_SIZEOF_${ctype} LANGUAGE C)
+    if(MPI_STUBS_SIZEOF_${ctype} EQUAL 4)
+      set(MPI_STUBS_${name}_KIND "SELECTED_INT_KIND(9)")
+    elseif(MPI_STUBS_SIZEOF_${ctype} EQUAL 8)
+      set(MPI_STUBS_${name}_KIND "SELECTED_INT_KIND(18)")
+    else()
+      message(FATAL_ERROR "${ctype} has ${MPI_STUBS_SIZEOF_${ctype}} bytes; mpif.h supports 4 or 8")
+    endif()
+    message(STATUS "mpi-stubs: MPI_${name}_KIND = ${MPI_STUBS_${name}_KIND}, for ${MPI_STUBS_SIZEOF_${ctype}}-byte ${ctype}")
+  endforeach()
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_EXTRA_INCLUDE_FILES)
+  configure_file(include/mpif.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/mpif.h @ONLY)
 endif()
 
 # Shared by default, static under emscripten, where packages link a static libmpi_abi.a into the
@@ -70,6 +96,10 @@ target_include_directories(mpistub PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+# The generated mpif.h, for src/mpi.f90 and for Fortran tests in the build tree.
+if(MPI_STUBS_ENABLE_FORTRAN)
+  target_include_directories(mpistub PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>)
+endif()
 
 # Create standard CMake namespace aliases
 add_library(MPI::MPI_C ALIAS mpistub)
@@ -156,7 +186,7 @@ foreach(script IN LISTS MPI_STUBS_WRAPPERS ITEMS mpiexec)
 endforeach()
 
 if(MPI_STUBS_ENABLE_FORTRAN)
-  install(FILES include/mpif.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/mpif.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod/
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
           OPTIONAL)
