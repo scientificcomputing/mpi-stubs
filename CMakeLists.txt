@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.15)
+# 3.17 for MACHO_COMPATIBILITY_VERSION and MACHO_CURRENT_VERSION.
+cmake_minimum_required(VERSION 3.17)
 project(mpistub LANGUAGES C CXX Fortran)
 
 # Source files
@@ -10,14 +11,32 @@ set(CMAKE_Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mod)
 # Build as a shared library
 add_library(mpistub SHARED ${MPI_STUB_SOURCES})
 
-# Force the output name to "mpi" to generate libmpi.so
+# MPI-5.0 Section 21.2.1 names the ABI library "mpi_abi". Its version is the ABI's major version,
+# MPI_ABI_VERSION in mpi.h, as in MPICH, Open MPI and the MPI Forum's reference stubs
+# (mpi-forum/mpi-abi-stubs). The library is then libmpi_abi.so.1 on Linux and libmpi_abi.1.dylib
+# on macOS, so a program built against another MPI-5 ABI library loads this one too.
+# On macOS, dyld also compares Mach-O versions: a program needs a library whose compatibility
+# version is at least that of the library it was linked against. MPICH builds libmpi_abi with
+# libtool version 1:0:0, which libtool turns into compatibility version 2 and current version 2.0
+# (current + 1). The stub records the same versions, so a program linked against MPICH loads it.
+file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/include/mpi.h MPI_ABI_VERSION_LINE REGEX "^#define MPI_ABI_VERSION +[0-9]+$")
+string(REGEX REPLACE "^#define MPI_ABI_VERSION +" "" MPI_ABI_MAJOR "${MPI_ABI_VERSION_LINE}")
+if(NOT MPI_ABI_MAJOR MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "No MPI_ABI_VERSION in include/mpi.h")
+endif()
 set_target_properties(mpistub PROPERTIES
-    OUTPUT_NAME "mpi"
-    VERSION "1.0.0"
-    SOVERSION "12"
+    OUTPUT_NAME "mpi_abi"
+    SOVERSION "${MPI_ABI_MAJOR}"
+    MACHO_COMPATIBILITY_VERSION 2
+    MACHO_CURRENT_VERSION 2.0
     C_STANDARD 11
     C_STANDARD_REQUIRED YES
 )
+# On Windows, the DLL is mpi_abi.dll without MinGW's "lib" prefix, the name that mpi4py and the
+# reference stubs load. The import library keeps the prefix, libmpi_abi.dll.a, so -lmpi_abi links.
+if(WIN32)
+  set_target_properties(mpistub PROPERTIES PREFIX "")
+endif()
 
 # Setup include directories
 target_include_directories(mpistub PUBLIC
@@ -38,9 +57,9 @@ include(GNUInstallDirs)
 # Use $0 to resolve the base directory at runtime so scripts are relocatable in Python wheels
 set(SCRIPT_BASE "#!/bin/sh\nDIR=\"$( cd \"$( dirname \"$0\" )/..\" && pwd )\"\n")
 
-set(WRAPPER_SCRIPT_C "${SCRIPT_BASE}exec \"${CMAKE_C_COMPILER}\" -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi\n")
-set(WRAPPER_SCRIPT_CXX "${SCRIPT_BASE}exec \"${CMAKE_CXX_COMPILER}\" -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi\n")
-set(WRAPPER_SCRIPT_FC "${SCRIPT_BASE}exec gfortran -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi\n")
+set(WRAPPER_SCRIPT_C "${SCRIPT_BASE}exec \"${CMAKE_C_COMPILER}\" -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi_abi\n")
+set(WRAPPER_SCRIPT_CXX "${SCRIPT_BASE}exec \"${CMAKE_CXX_COMPILER}\" -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi_abi\n")
+set(WRAPPER_SCRIPT_FC "${SCRIPT_BASE}exec gfortran -I\"$DIR/${CMAKE_INSTALL_INCLUDEDIR}\" \"$@\" -L\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -Wl,-rpath,\"$DIR/${CMAKE_INSTALL_LIBDIR}\" -lmpi_abi\n")
 
 # Copy the physical mpiexec script and FORCE Unix line endings (LF)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/bin/mpiexec ${CMAKE_CURRENT_BINARY_DIR}/mpiexec NEWLINE_STYLE LF)

@@ -138,7 +138,7 @@ jobs:
         if [ "$RUNNER_OS" = "Windows" ]; then
           # Windows Python cannot run the stub's mpicc, a shell script, so a configuration file
           # gives mpi4py the stub's headers and import library, with Windows paths.
-          printf '[mpi]\ninclude_dirs = %s\nlibrary_dirs = %s\nlibraries = mpi\n' \
+          printf '[mpi]\ninclude_dirs = %s\nlibrary_dirs = %s\nlibraries = mpi_abi\n' \
             "$(cygpath -w "$PWD/stub-install/include")" "$(cygpath -w "$PWD/stub-install/lib")" > mpi-stub.cfg
           # "section,file": without the section, mpi4py splits "file:section" at the colon of the
           # drive letter.

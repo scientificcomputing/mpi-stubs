@@ -3,7 +3,7 @@
 
 A lightweight, ABI-compliant mock implementation of the Message Passing Interface (MPI) for compiling and running MPI applications in a serial (single-process) environment.
 
-This package provides the essential C, C++, and Fortran headers (`mpi.h`, `mpif.h`), a dummy shared library (`libmpi.so`), and standard compiler wrappers (`mpicc`, `mpicxx`, `mpif90`, `mpiexec`)—all conveniently installable via `pip`.
+This package provides the essential C, C++, and Fortran headers (`mpi.h`, `mpif.h`), a shared library (`libmpi_abi`, the library name that MPI-5.0 sets for its ABI), and standard compiler wrappers (`mpicc`, `mpicxx`, `mpif90`, `mpiexec`)—all conveniently installable via `pip`.
 
 ## 🚀 Why use `mpi-stubs`?
 Many scientific computing libraries (e.g., PETSc, SLEPc, HDF5, FEniCSx, KaHIP) have hard dependencies on MPI. When you only need to run these libraries serially or want to build a minimal Docker image/CI pipeline, installing a full MPI implementation (like OpenMPI or MPICH) adds unnecessary bloat, compilation time, and complexity.
@@ -45,7 +45,7 @@ You can use `mpicc`, `mpicxx`, and `mpif90` directly from your terminal:
 mpicc my_mpi_code.c -o my_program
 ```
 
-Behind the scenes, these wrappers intercept the call, attach the correct include paths to `mpi.h`, link `libmpi.so`, and pass the rest of the arguments to your system's underlying compiler (e.g., `gcc` or `clang`).
+Behind the scenes, these wrappers intercept the call, attach the correct include paths to `mpi.h`, link `libmpi_abi`, and pass the rest of the arguments to your system's underlying compiler (e.g., `gcc` or `clang`).
 
 ### Running Code
 
