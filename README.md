@@ -84,6 +84,31 @@ mpiexec -n 4 ./my_program
 
 If you are building a CMake project that calls `find_package(MPI)`, ensure your Python environment is active. CMake will automatically discover the `mpicc` and `mpicxx` compilers in your `PATH` and configure your project to build against the stubs.
 
+A project can also find the stub itself, without the compiler wrappers. This works with native CMake on Windows too, which cannot run the wrappers:
+
+```cmake
+find_package(MPIStubs CONFIG REQUIRED)   # add the installation prefix to CMAKE_PREFIX_PATH
+target_link_libraries(my_program PRIVATE MPIStubs::mpi_abi)
+```
+
+For an installation with `pip`, the prefix is the package's data directory:
+
+```bash
+python -c "import mpi_stubs; print(mpi_stubs.DATA_DIR)"
+```
+
+The package also sets `MPIStubs_FORTRAN` and `MPIStubs_SHARED`, which say whether the installation has the Fortran layer and a shared library.
+
+### Using with pkg-config
+
+The installation has `mpi_abi.pc` and `mpi.pc` in `<libdir>/pkgconfig`, with the same flags. `<libdir>` is `<prefix>/lib`, or `<prefix>/lib64` on some Linux distributions, such as the manylinux images that build wheels:
+
+```bash
+PKG_CONFIG_PATH=<prefix>/lib/pkgconfig pkg-config --cflags --libs mpi
+```
+
+Both files give their directories relative to their own location, so they stay correct when the installation moves, as inside a Python wheel. Unlike `mpicc`, the flags record no rpath: a program linked against the shared library finds it only when `<libdir>` is on the loader's search path (`LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` on macOS, `PATH` for the DLL in `<prefix>/bin` on Windows).
+
 ## 🧪 Testing
 
 ### C tests
