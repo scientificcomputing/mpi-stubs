@@ -199,3 +199,23 @@ if(TARGET mpistub AND MPI_STUBS_ENABLE_FORTRAN)
   endif()
   add_test(NAME FortranKinds COMMAND test_fortran_kinds)
 endif()
+
+# mpi.h compiles without warnings under strict flags, in C and, when the project has C++, in C++.
+# Projects that include it, such as HDF5 with -Wredundant-decls, would otherwise warn in every
+# file. The flags turn warnings into errors, so a regression fails the build.
+set(MPI_STUBS_HEADER_FLAGS -Wall -Wextra -Wpedantic -Wredundant-decls -Werror)
+mpi_stubs_add_test_executable(test_header test_header.c)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(test_header PRIVATE ${MPI_STUBS_HEADER_FLAGS}
+                         $<$<C_COMPILER_ID:Clang,AppleClang>:-Wnewline-eof>)
+endif()
+add_test(NAME HeaderWarnings.C COMMAND test_header)
+get_property(MPI_STUBS_LANGUAGES GLOBAL PROPERTY ENABLED_LANGUAGES)
+if("CXX" IN_LIST MPI_STUBS_LANGUAGES)
+  mpi_stubs_add_test_executable(test_header_cxx test_header.cpp)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_header_cxx PRIVATE ${MPI_STUBS_HEADER_FLAGS}
+                           $<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wnewline-eof>)
+  endif()
+  add_test(NAME HeaderWarnings.CXX COMMAND test_header_cxx)
+endif()
