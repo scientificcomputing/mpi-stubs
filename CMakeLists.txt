@@ -1,13 +1,21 @@
 # 3.17 for MACHO_COMPATIBILITY_VERSION and MACHO_CURRENT_VERSION.
 cmake_minimum_required(VERSION 3.17)
 # The version comes from pyproject.toml, so that the Python package, the CMake package and the
-# pkg-config files give the same one.
-file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml MPI_STUBS_VERSION_LINE REGEX "^version = \"[0-9.]+\"$")
-string(REGEX REPLACE "^version = \"([0-9.]+)\"$" "\\1" MPI_STUBS_VERSION "${MPI_STUBS_VERSION_LINE}")
+# pkg-config files give the same one: from scikit-build-core when it runs the build, otherwise read
+# from the file. CMake versions are numeric, so a suffix such as rc1 or .dev0 is dropped.
+if(DEFINED SKBUILD_PROJECT_VERSION)
+  set(MPI_STUBS_VERSION "${SKBUILD_PROJECT_VERSION}")
+else()
+  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml MPI_STUBS_VERSION
+       REGEX "^version *= *[\"'][0-9]" LIMIT_COUNT 1)
+endif()
+string(REGEX MATCH "[0-9]+(\\.[0-9]+)*" MPI_STUBS_VERSION "${MPI_STUBS_VERSION}")
 if(NOT MPI_STUBS_VERSION)
   message(FATAL_ERROR "No version in pyproject.toml")
 endif()
 project(mpistub VERSION ${MPI_STUBS_VERSION} LANGUAGES C CXX)
+# Before any use of CMAKE_INSTALL_<dir>, such as the installed include directory of the library.
+include(GNUInstallDirs)
 
 # The Fortran layer (mpif.h, the mpi module and mpif90) is optional, because the MPI-5 ABI covers
 # C only and emscripten has no Fortran compiler. It is on by default when CMake finds a Fortran
@@ -112,8 +120,6 @@ endif()
 add_library(MPI::MPI_C ALIAS mpistub)
 add_library(MPI::MPI_CXX ALIAS mpistub)
 
-include(GNUInstallDirs)
-
 # ==============================================================================
 # WRAPPER GENERATION
 # ==============================================================================
@@ -208,6 +214,14 @@ install(EXPORT MPIStubTargets
         NAMESPACE MPIStubs::
         FILE MPIStubsTargets.cmake
         DESTINATION ${MPI_STUBS_CMAKE_DIR})
+# MPIStubs_FORTRAN and MPIStubs_SHARED are ON or OFF, whatever spelling the options were given in.
+foreach(flag MPI_STUBS_ENABLE_FORTRAN BUILD_SHARED_LIBS)
+  if(${flag})
+    set(${flag}_VALUE ON)
+  else()
+    set(${flag}_VALUE OFF)
+  endif()
+endforeach()
 configure_package_config_file(cmake/MPIStubsConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/MPIStubsConfig.cmake
     INSTALL_DESTINATION ${MPI_STUBS_CMAKE_DIR})
@@ -220,16 +234,22 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/MPIStubsConfig.cmake
 
 # pkg-config files: mpi_abi.pc, after the library, and mpi.pc, the generic name that Debian's
 # mpi-default-dev also uses. A relative install directory is written relative to the .pc file
-# (${pcfiledir}), so the installation can move; an absolute one is kept.
-foreach(dir INCLUDEDIR LIBDIR)
-  if(IS_ABSOLUTE "${CMAKE_INSTALL_${dir}}")
-    set(PC_${dir} "${CMAKE_INSTALL_${dir}}")
-  else()
-    file(RELATIVE_PATH rel "/prefix/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/prefix/${CMAKE_INSTALL_${dir}}")
-    string(REGEX REPLACE "/$" "" rel "${rel}")
-    set(PC_${dir} "\${pcfiledir}/${rel}")
-  endif()
-endforeach()
+# (${pcfiledir}), so the installation can move; an absolute one is kept. With an absolute libdir,
+# the .pc files are outside the prefix, so both directories are written as absolute paths.
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+  set(PC_INCLUDEDIR "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+  set(PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+  foreach(dir INCLUDEDIR LIBDIR)
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_${dir}}")
+      set(PC_${dir} "${CMAKE_INSTALL_${dir}}")
+    else()
+      file(RELATIVE_PATH rel "/prefix/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/prefix/${CMAKE_INSTALL_${dir}}")
+      string(REGEX REPLACE "/$" "" rel "${rel}")
+      set(PC_${dir} "\${pcfiledir}/${rel}")
+    endif()
+  endforeach()
+endif()
 configure_file(cmake/mpi.pc.in ${CMAKE_CURRENT_BINARY_DIR}/mpi.pc @ONLY)
 foreach(pc mpi_abi.pc mpi.pc)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mpi.pc RENAME ${pc}

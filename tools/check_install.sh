@@ -137,12 +137,14 @@ if [ "$windows" = no ]; then
 fi
 
 # pkg-config: mpi.pc and mpi_abi.pc give the same flags. Its Libs have no rpath, so the program
-# finds a shared library through the loader's search path.
+# finds a shared library through the loader's search path. The C compiler is the build's own.
+# pkg-config escapes spaces in paths with a backslash, which eval turns back into one word.
 if command -v pkg-config > /dev/null; then
-  compiler=$("$mpicc" -show | cut -d' ' -f1)
+  compiler=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' "$build/CMakeCache.txt")
   for pc in mpi mpi_abi; do
-    # shellcheck disable=SC2046
-    if "$compiler" "$work/hello.c" -o "$work/hello-$pc" $(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --cflags --libs $pc) &&
+    pc_flags=$(PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --cflags --libs $pc)
+    eval "flags=($pc_flags)"
+    if "$compiler" "$work/hello.c" -o "$work/hello-$pc" "${flags[@]}" &&
        PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib" DYLD_LIBRARY_PATH="$prefix/lib" "$work/hello-$pc"; then
       :
     else

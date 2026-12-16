@@ -11,8 +11,8 @@
 # The MPI-5 ABI version of the library, MPI_ABI_VERSION in mpi.h.
 set(MPIStubs_ABI_VERSION @MPI_ABI_MAJOR@)
 # Whether the installation has the Fortran layer, and whether libmpi_abi is shared or static.
-set(MPIStubs_FORTRAN @MPI_STUBS_ENABLE_FORTRAN@)
-set(MPIStubs_SHARED @BUILD_SHARED_LIBS@)
+set(MPIStubs_FORTRAN @MPI_STUBS_ENABLE_FORTRAN_VALUE@)
+set(MPIStubs_SHARED @BUILD_SHARED_LIBS_VALUE@)
 
 include("${CMAKE_CURRENT_LIST_DIR}/MPIStubsTargets.cmake")
 check_required_components(MPIStubs)
