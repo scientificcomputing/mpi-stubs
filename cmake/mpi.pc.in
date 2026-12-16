@@ -1,0 +1,10 @@
+# pkg-config file of mpi-stubs, installed as mpi_abi.pc and mpi.pc. The directories are relative
+# to this file (pcfiledir), so the installation can move, as inside a Python wheel.
+includedir=@PC_INCLUDEDIR@
+libdir=@PC_LIBDIR@
+
+Name: mpi-stubs
+Description: Single-process MPI with the MPI-5 ABI (libmpi_abi)
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lmpi_abi
