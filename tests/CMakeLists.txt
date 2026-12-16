@@ -129,6 +129,17 @@ add_test(NAME PersistentCollective COMMAND test_persistent_collective)
 add_test(NAME PersistentCollective.stub COMMAND test_persistent_collective stub)
 set_tests_properties(PersistentCollective.stub PROPERTIES LABELS "stub")
 
+# Collectives in which every process sends and receives, and the neighbourhood collectives:
+# each in its blocking, nonblocking and persistent forms, with int and with large counts, and
+# with MPI_IN_PLACE where allowed. Every element of the receive buffer is checked. The
+# large-count forms of the v and w variants take absolute addresses as displacements, which
+# exceed INT_MAX on 64-bit Linux and macOS. Portable: the test needs one process.
+# Collectives.stub also checks that MPI_Exscan leaves its receive buffer untouched.
+mpi_stubs_add_test_executable(test_collectives test_collectives.c)
+add_test(NAME Collectives COMMAND test_collectives)
+add_test(NAME Collectives.stub COMMAND test_collectives stub)
+set_tests_properties(Collectives.stub PROPERTIES LABELS "stub")
+
 # Partitioned communication: partitions arrive only when the send partitions they need are
 # ready, with different numbers of partitions on the two sides and with derived datatypes;
 # requests are reusable, and sends and receives match in the order of their initialization.
