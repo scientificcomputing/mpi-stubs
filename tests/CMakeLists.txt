@@ -247,3 +247,12 @@ if(MPI_STUBS_ABI_HEADER AND EXISTS "${MPI_STUBS_ABI_HEADER}")
 else()
   message(STATUS "mpi.h not found: the ABI test is not built")
 endif()
+
+# The stub's mpiexec: one process, an error for more, and the options it honours or skips.
+# Only with the stub built in the same tree, and where a POSIX shell can run the script.
+find_program(MPI_STUBS_SH sh)
+if(TARGET mpistub AND MPI_STUBS_SH)
+  add_test(NAME Mpiexec COMMAND ${MPI_STUBS_SH} ${CMAKE_CURRENT_SOURCE_DIR}/test_mpiexec.sh
+           ${CMAKE_BINARY_DIR}/mpiexec)
+  set_tests_properties(Mpiexec PROPERTIES LABELS "stub")
+endif()
