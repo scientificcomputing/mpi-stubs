@@ -44,12 +44,32 @@ elif [ ! -x "$compiler" ]; then
   compiler=$(basename "$compiler")
 fi
 
+# q WORD: WORD, in double quotes if it contains whitespace. The wrapper runs its commands from
+# arrays and needs no quotes, but what it prints is parsed: FindMPI reads "-I<dir>" and
+# "-I\"<dir>\"", and splits an unquoted directory at a space. Words without whitespace print as
+# they are, as MPICH and Open MPI print them.
+q() {
+  case "$1" in
+    *[[:space:]]*) printf '"%s"' "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# The flags to run with, and the same flags as printed.
 compile_flags=("-I$incdir")
+compile_shown=("-I$(q "$incdir")")
 link_flags=("-L$libdir")
+link_shown=("-L$(q "$libdir")")
 if [ "$use_rpath" = 1 ]; then
   link_flags+=("-Wl,-rpath,$libdir")
+  # FindMPI reads a quoted directory after "-Xlinker", but not inside "-Wl,-rpath,<dir>".
+  case "$libdir" in
+    *[[:space:]]*) link_shown+=(-Xlinker -rpath -Xlinker "$(q "$libdir")") ;;
+    *) link_shown+=("-Wl,-rpath,$libdir") ;;
+  esac
 fi
 link_flags+=("-l$libs")
+link_shown+=("-l$libs")
 
 mode=link    # link, compile, plain (no MPI flags), or a query
 show=no
@@ -77,20 +97,29 @@ if [ "${#args[@]}" -eq 1 ] && [ "${args[0]}" = "-v" ] && [ "$show" = no ]; then
 fi
 
 case "$mode" in
-  query-compile) echo "${compile_flags[*]}"; exit 0 ;;
-  query-link) echo "${link_flags[*]}"; exit 0 ;;
-  query-incdir) echo "$incdir"; exit 0 ;;
-  query-libdir) echo "$libdir"; exit 0 ;;
+  query-compile) echo "${compile_shown[*]}"; exit 0 ;;
+  query-link) echo "${link_shown[*]}"; exit 0 ;;
+  query-incdir) q "$incdir"; echo; exit 0 ;;
+  query-libdir) q "$libdir"; echo; exit 0 ;;
   query-libs) echo "$libs"; exit 0 ;;
-  query-bindir) echo "$bindir"; exit 0 ;;
-  query-rpath) if [ "$use_rpath" = 1 ]; then echo "$libdir"; fi; exit 0 ;;
+  query-bindir) q "$bindir"; echo; exit 0 ;;
+  query-rpath) if [ "$use_rpath" = 1 ]; then q "$libdir"; echo; fi; exit 0 ;;
+esac
+
+if [ "$show" = yes ]; then
+  shown=("$(q "$compiler")")
+  case "$mode" in
+    compile | link) shown+=("${compile_shown[@]}") ;;
+  esac
+  for arg in ${args[@]+"${args[@]}"}; do shown+=("$(q "$arg")"); done
+  if [ "$mode" = link ]; then shown+=("${link_shown[@]}"); fi
+  echo "${shown[*]}"
+  exit 0
+fi
+
+case "$mode" in
   compile) command=("$compiler" "${compile_flags[@]}" ${args[@]+"${args[@]}"}) ;;
   link) command=("$compiler" "${compile_flags[@]}" ${args[@]+"${args[@]}"} "${link_flags[@]}") ;;
   plain) command=("$compiler" ${args[@]+"${args[@]}"}) ;;
 esac
-
-if [ "$show" = yes ]; then
-  echo "${command[*]}"
-else
-  exec "${command[@]}"
-fi
+exec "${command[@]}"

@@ -58,19 +58,25 @@ check_answer() {  # check_answer QUERY EXPECTED
   got=$("$mpicc" "$1")
   if [ "$got" != "$2" ]; then echo "mpicc $1 gives '$got', expected '$2'"; failed=1; fi
 }
+# The answers print a directory that contains whitespace in double quotes, which FindMPI reads
+# as one word, and then give the rpath as "-Xlinker -rpath -Xlinker <dir>".
+case "$prefix" in
+  *[[:space:]]*) inc="\"$prefix/include\"" lib="\"$prefix/lib\"" rpath_flag="-Xlinker -rpath -Xlinker \"$prefix/lib\"" ;;
+  *) inc=$prefix/include lib=$prefix/lib rpath_flag="-Wl,-rpath,$prefix/lib" ;;
+esac
 rpath=""
 if [ "$variant" = shared ] && [ "${shared_files[0]}" != bin/mpi_abi.dll ]; then
-  rpath=$prefix/lib
+  rpath=$lib
 fi
 check_answer -showme:libs mpi_abi
-check_answer -showme:incdirs "$prefix/include"
-check_answer -showme:libdirs "$prefix/lib"
-check_answer -showme:compile "-I$prefix/include"
+check_answer -showme:incdirs "$inc"
+check_answer -showme:libdirs "$lib"
+check_answer -showme:compile "-I$inc"
 check_answer -showme:rpath "$rpath"
 if [ -n "$rpath" ]; then
-  check_answer -showme:link "-L$prefix/lib -Wl,-rpath,$prefix/lib -lmpi_abi"
+  check_answer -showme:link "-L$lib $rpath_flag -lmpi_abi"
 else
-  check_answer -showme:link "-L$prefix/lib -lmpi_abi"
+  check_answer -showme:link "-L$lib -lmpi_abi"
 fi
 case "$("$mpicc" -show -c x.c)" in
   *-lmpi_abi*) echo "mpicc -show -c adds link flags when compiling"; failed=1 ;;

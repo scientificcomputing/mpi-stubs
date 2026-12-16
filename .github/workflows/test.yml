@@ -111,9 +111,11 @@ jobs:
     # --- 5. Install, and build a program with the installed mpicc ---
     # The installed files must match the variant: the library's file names, and mpif90, mpif.h and
     # the mpi module only with the Fortran layer.
+    # The Unix jobs install into a directory whose name contains a space, which the wrappers'
+    # answers to FindMPI must keep in one piece.
     - name: Check the installation (Unix)
       if: runner.os != 'Windows'
-      run: bash tools/check_install.sh build install ${{ matrix.variant }}
+      run: bash tools/check_install.sh build "install dir" ${{ matrix.variant }}
 
     - name: Check the installation (Windows)
       if: runner.os == 'Windows'
