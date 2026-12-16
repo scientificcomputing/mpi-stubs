@@ -9,7 +9,6 @@ hdf5.sh
 kahip.sh
 main.py
 mpi4py.sh
-pyproject.toml
 python/
 run.sh
 sleps.sh
