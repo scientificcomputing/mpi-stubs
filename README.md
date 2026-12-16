@@ -12,7 +12,7 @@ Many scientific computing libraries (e.g., PETSc, SLEPc, HDF5, FEniCSx, KaHIP) h
 
 * **Drop-in Compiler Wrappers**: `mpicc`, `mpicxx`, and `mpif90` are provided and automatically link against the dummy MPI library.
 
-* **Mock Executable**: A mock `mpiexec` / `mpirun` command that safely ignores MPI arguments (like `-n 4`) and simply executes the program serially.
+* **Single-process `mpiexec`**: `mpiexec -n 1` runs the program as one process. It honours the options one process can (`-genv`, `-x`, `-wdir`) and stops with an error when asked for more processes.
 
 * **Broad Compatibility**: Implements Point-to-Point, Collectives, Attribute Caching (required by PETSc), and File I/O (required by HDF5).
 
@@ -75,10 +75,12 @@ Link flags are added only when the wrapper links, not with `-c`, `-S`, `-E`, `-M
 You can run your compiled program normally or use the packaged `mpiexec`:
 
 ```bash
-mpiexec -n 4 ./my_program
+mpiexec -n 1 ./my_program
 ```
 
-*Note: Because this is a stub environment, `mpiexec` simply strips the `-n 4` arguments and runs `./my_program` as a standard, single-process executable. `MPI_Comm_size` will always return `1`, and `MPI_Comm_rank` will always return `0`.*
+The stub runs one process: `MPI_Comm_size` always returns `1`, and `MPI_Comm_rank` always returns `0`. A program started with `-n 4` would therefore see one process where it expects four, so `mpiexec` stops with an error for any number other than 1, and for an MPMD launch (`A : B`). Set `MPI_STUBS_IGNORE_NP=1` to run one process anyway, with a warning.
+
+`mpiexec` honours the options that make sense for one process: `-env` and `-genv NAME VALUE` (MPICH) and `-x NAME[=VALUE]` (Open MPI) set the program's environment, and `-wdir DIR` sets its working directory. It skips the value of common options such as `-host`, `--map-by`, `--bind-to` and `--mca`, and ignores other options.
 
 ### Using with CMake
 
