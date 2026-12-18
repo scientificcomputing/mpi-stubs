@@ -169,6 +169,24 @@ static void test_constructors(void)
   check_bounds(t, 0, 10 * n, 3 * n, 3 * n);
   check_envelope(t, MPI_COMBINER_DARRAY, 8, 0, 1);
   CHECK_MPI(MPI_Type_free(&t));
+
+  /* 40 ints, cyclic over 2 processes. With the default block size of 1, process 0 holds the
+   * 20 even ints. With a block size of 19 it holds ints 0 to 18 and 38 to 39. The ABI of
+   * MPI-5.0 gave MPI_DISTRIBUTE_DFLT_DARG the value 19, so a block size of 19 was taken for
+   * the default; the erratum of mpi-forum/mpi-issues#1128 makes it -5. */
+  gsize = 40, distrib = MPI_DISTRIBUTE_CYCLIC, psize = 2;
+  CHECK_MPI(MPI_Type_create_darray(2, 0, 1, &gsize, &distrib, &darg, &psize, MPI_ORDER_C, MPI_INT, &t));
+  CHECK(size_of(t) == 20 * n);
+  CHECK_MPI(MPI_Type_get_contents(t, 8, 0, 1, ints, addrs, types));
+  CHECK(ints[5] == MPI_DISTRIBUTE_DFLT_DARG);
+  CHECK_MPI(MPI_Type_free(&t));
+  darg = 19;
+  CHECK_MPI(MPI_Type_create_darray(2, 0, 1, &gsize, &distrib, &darg, &psize, MPI_ORDER_C, MPI_INT, &t));
+  CHECK(size_of(t) == 21 * n);
+  check_bounds(t, 0, 40 * n, 0, 40 * n);
+  CHECK_MPI(MPI_Type_get_contents(t, 8, 0, 1, ints, addrs, types));
+  CHECK(ints[5] == 19);
+  CHECK_MPI(MPI_Type_free(&t));
 }
 
 /* A datatype made by a large-count constructor has large-count contents, which only the
@@ -458,6 +476,14 @@ static void test_stub(void)
   CHECK(error_class(MPI_Type_create_f90_real(MPI_UNDEFINED, MPI_UNDEFINED, &f90)) == MPI_ERR_ARG);
   CHECK(error_class(MPI_Type_create_f90_complex(MPI_UNDEFINED, MPI_UNDEFINED, &f90)) == MPI_ERR_ARG);
   CHECK(error_class(MPI_Type_create_f90_integer(MPI_UNDEFINED, &f90)) == MPI_ERR_ARG);
+
+  /* A block distribution whose block size times the number of processes is less than the
+   * number of elements is erroneous (Section 5.1.4): one process with a block of 19 ints
+   * cannot hold 20 ints. With MPI_DISTRIBUTE_DFLT_DARG at 19, as in the ABI of MPI-5.0, the
+   * block size of 19 was taken for the default and the call succeeded. */
+  int gsize = 20, distrib = MPI_DISTRIBUTE_BLOCK, darg = 19, psize = 1;
+  MPI_Datatype darray;
+  CHECK(error_class(MPI_Type_create_darray(1, 0, 1, &gsize, &distrib, &darg, &psize, MPI_ORDER_C, MPI_INT, &darray)) == MPI_ERR_ARG);
 
   /* A struct of a REAL16 and a CHARACTER has the extent of the Fortran derived type: 17
    * bytes rounded up to the 16-byte alignment of REAL16. */
